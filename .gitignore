@@ -1,0 +1,47 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.cache/
+.ruff_cache/
+.pytest_cache/
+.idea/
+*.log
+.DS_Store
+Thumbs.db
+
+# Local user configuration and secrets
+config.json
+config.json.bak*
+config.yaml
+*.local.yaml
+.env
+.env.*
+!.env.example
+
+# Generated output and scratch workspaces
+output/
+outputs/
+*_output/
+examples/output/
+_scratch/
+logs/
+experiments/
+
+# Internal workspace metadata and local history backups (never upload)
+.dsh/
+*.bundle
+
+# Internal development notes, acceptance reports and planning documents
+docs/
+
+# Godot import cache and generated editor metadata
+godot_gui/.godot/
+
+# Downloaded model artifacts
+official_models/
+*.onnx
+*.pdmodel
+*.pdiparams
+*.whl

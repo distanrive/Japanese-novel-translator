@@ -1,0 +1,12 @@
+# Install with the USTC PyPI mirror (see scripts/setup_env.ps1) into the
+# project .venv.  The local OCR engine (NDLOCR-Lite detector + 48px PyTorch
+# recognizer) lives in its own managed environment created by
+# scripts/install_ndlocr48.py; the main environment intentionally has no
+# PaddleOCR/CUDA packages.  These are the human-readable runtime constraints
+# from pyproject.toml; CI and reproducible installs use the committed
+# uv.lock instead. Update both together.
+httpx>=0.27
+Pillow>=10.0
+python-dotenv>=1.0
+numpy>=1.24,<2.4
+websockets>=12

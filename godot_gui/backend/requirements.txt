@@ -1,0 +1,6 @@
+# The backend also uses httpx for API connection tests/model discovery.
+# Install the repository-root requirements.txt into the project .venv
+# (scripts/setup_env.ps1). NDLOCR-Lite detection + 48px recognition lives in
+# its own managed .cache/ndlocr48-venv created by scripts/install_ndlocr48.py.
+httpx>=0.27
+websockets>=12

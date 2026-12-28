@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "name": "synthetic-regression-example",
+  "description": "仅用于展示格式的合成示例；不要把真实小说片段放进仓库。",
+  "cases": [
+    {
+      "case_id": "pronoun-example",
+      "tags": ["pronoun", "gender"],
+      "blocks": [
+        {
+          "block_id": 7,
+          "text": "少女は窓の外を見つめていた。今夜も星がよく見える。"
+        }
+      ],
+      "checks": [
+        {
+          "check_id": "no-male-pronoun",
+          "kind": "forbidden_regex",
+          "pattern": "(?<!其)他(?!人|们)",
+          "severity": "critical",
+          "note": "此处明确为少女视角，不应写成男性“他”；最终仍须人工确认指代。"
+        }
+      ],
+      "human_review": [
+        {
+          "item": "指代主体与性别是否准确",
+          "severity": "critical",
+          "guidance": "按原文明确证据判断，不能仅凭第一人称自称。"
+        }
+      ]
+    },
+    {
+      "case_id": "lexical-example",
+      "tags": ["terminology"],
+      "blocks": [
+        {
+          "block_id": 12,
+          "text": "店主は冷たい水を差し出した。"
+        }
+      ],
+      "checks": [
+        {
+          "check_id": "required-word",
+          "kind": "required_regex",
+          "pattern": "水",
+          "severity": "major",
+          "note": "合成示例：检查必须保留关键词。"
+        }
+      ],
+      "human_review": []
+    }
+  ]
+}

@@ -1,0 +1,97 @@
+{
+  "schema_version": 5,
+  "api": {
+    "provider": "deepseek",
+    "protocol": "openai_chat",
+    "base_url": "https://api.deepseek.com",
+    "model": "deepseek-flash",
+    "temperature": 0.35,
+    "max_output_tokens": 65536,
+    "timeout_seconds": 180,
+    "retries": 3,
+    "max_retry_wait_seconds": 60,
+    "reasoning_mode": "max",
+    "reasoning_budget_tokens": 0,
+    "api_key_encrypted": "",
+    "api_keys_encrypted": {}
+  },
+  "ocr": {
+    "backend": "ndlocr48",
+    "ndlocr48_python": "",
+    "ndlocr48_device": "auto",
+    "confidence_threshold": 0.82,
+    "text_ratio_threshold": 0.65,
+    "min_reference_chars": 260,
+    "strip_ruby": true,
+    "ruby_width_ratio": 0.72,
+    "strict_gate": false
+  },
+  "filename_hints": {
+    "cover": [
+      "*cover*",
+      "hyoushi",
+      "front",
+      "表紙",
+      "表纸"
+    ],
+    "illustration": [
+      "illust",
+      "illustration",
+      "insert",
+      "color",
+      "colour",
+      "kuchie",
+      "*fmatter*",
+      "口絵",
+      "挿絵",
+      "插画",
+      "插图"
+    ],
+    "toc": [
+      "toc",
+      "contents",
+      "mokuji",
+      "目次"
+    ],
+    "copyright": [
+      "copyright",
+      "colophon",
+      "okuduke",
+      "奥付"
+    ],
+    "blank": [
+      "blank",
+      "白紙",
+      "白纸"
+    ]
+  },
+  "translation": {
+    "max_source_chars": 9000,
+    "max_blocks": 200,
+    "glossary_path": "",
+    "context_paragraphs": 100,
+    "series_glossary_path": "",
+    "prompt_path": "",
+    "style_notes_path": "",
+    "extract_glossary": false
+  },
+  "glossary_generation": {
+    "enabled": true
+  },
+  "paragraph_merge": {
+    "enabled": false,
+    "api_source": "translation",
+    "provider": "deepseek",
+    "protocol": "openai_chat",
+    "base_url": "https://api.deepseek.com",
+    "model": "",
+    "reasoning_mode": "high",
+    "reasoning_budget_tokens": 0,
+    "batch_blocks": 60
+  },
+  "runtime": {
+    "last_input_dir": "",
+    "last_output_dir": "",
+    "log_keep": 20
+  }
+}

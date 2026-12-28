@@ -1,0 +1,178 @@
+# Changelog
+
+All notable changes to Japanese Novel Translator are recorded here. The root
+[`version`](version) file remains the single version source.
+
+## 2.1.0 — 2026-12-28
+
+- **OCR reading order is trusted end to end.** `ndlocr48` assigns
+  `source_index` to every line from the backend's own output; the compact OCR
+  cache stores it, line-copy helpers preserve it, and `order_lines()` uses it
+  directly. Only line lists without complete source order (older caches or
+  imported lines) use the independent geometric fallback: recursive XY-cut by
+  projection gaps plus overlap clustering with the writing direction decided
+  per region.
+- **Independent rewrite of `ocr_engine.py` and `quality.py`.** Removed the
+  legacy PaddleOCR payload extraction (`rec_texts`/`rec_polys`/`res`),
+  `jsonable`, `find_key` and generic box normalisation; `extract_lines()`
+  now accepts only the project's own compact `{"lines":[...]}` contract and
+  validates finite numbers. Furigana splitting now uses local evidence
+  relative to one nearby non-kana base line (kana-only, smaller thickness,
+  right of a vertical column or above a horizontal line, along-line overlap
+  and adjacency); it supports horizontal pages and keeps boxes without
+  strong evidence in the body. Quality scoring was restructured into
+  confidence, text-plausibility and length signals with a multiplicative
+  plausibility score.
+- **Line-level quality hints and quieter short-page handling.** Manifest pages
+  and `ocr_quality.md` now record `text_plausibility`, minimum line
+  confidence, low-confidence line count, decoration-line count and
+  `suspicious_lines` (weak hints only — never auto-deleted or re-OCR'd).
+  Quoted silence such as `「……」` is protected from the decoration rule.
+  A clearly short body page whose confidence/plausibility are normal is
+  marked as non-blocking `short_page` instead of `length_review`; short pages
+  with weak confidence/plausibility stay `length_review`.
+  `QUALITY_ALGORITHM_VERSION` becomes `quality-v3`; a normal run
+  re-evaluates cached OCR lines without reloading the OCR engine.
+- **Additional shipping-code similarity cleanup.** `text_processing.py`'s
+  correction table (previously the same four-field rule structure and five
+  regex rules as a reference project) is now a set of explicit
+  string/context transformations with stable report labels; `audit.py`'s
+  kana counting, distinctive-line selection and five audit checks were split
+  into independent helpers with unchanged behaviour and thresholds; the ruby
+  review-row construction uses a segmented `_ruby_record()` helper. An
+  independent similarity review found no remaining non-trivial identical
+  fragments in the current shipping Python; historical commits and old
+  releases still contain earlier code and would need authorization or history
+  cleanup before redistribution.
+- **Tests/version:** offline suite **342 tests OK** (1 skipped; OpenCV crop
+  test in the minimal environment); `version=2.1.0`. No real DeepSeek/OCR
+  calls were made; real `config.json`, user outputs and old outputs were not
+  modified. `CONFIG_SCHEMA_VERSION` stays 5.
+- **Copyright and acceptable-use notice.** Added [`COPYRIGHT.md`](COPYRIGHT.md)
+  and a prominent README section. Users must own or be authorized to process
+  the input materials and output text, have full control over their use, and
+  bear the risks and third-party claims arising from their use; the software
+  license does not grant rights to input or output text. `scripts/check_release.py`
+  now requires this notice.
+
+## 2.0.1 — 2026-12-28
+
+- **Paragraph merge output allowance.** Removed the fixed 8192 `max_tokens`
+  cap for the optional paragraph-merge stage. It now uses the main API's
+  configured `api.max_output_tokens` (default 65536), because thinking tokens
+  count toward `max_tokens`.
+- **A truncated merge batch no longer stops the remaining batches.**
+  `ResponseTruncated` is batch-specific and is excluded from the
+  consecutive-failure early stop: that batch keeps its original paragraphs
+  and later batches are still requested. Fatal API errors still stop
+  immediately, and two consecutive other request failures still stop early.
+  Truncated output is never cached.
+- **Merge reasoning now defaults to `high`.** Changed the default and
+  fallback from `off` to `high` in the config dataclass, normalization,
+  migration, CLI help, example config and GUI hints/fallbacks. An explicitly
+  saved `off/low/max` is preserved; the retired `inherit` value maps to
+  `high`. `CONFIG_SCHEMA_VERSION` stays 5.
+- **OCR worker encoding hardening.** The `ndlocr48` subprocess now gets
+  `PYTHONUTF8=1`/`PYTHONIOENCODING=utf-8` so the JSON-lines channel cannot
+  fall back to a Windows ANSI code page on non-UTF-8 locales.
+
+## 2.0.0 — 2026-12-28
+
+- **Single OCR backend.** `ndlocr48` (NDLOCR-Lite detection/layout +
+  manga-image-translator 48px line recognizer) is the only product backend.
+  Removed the legacy 24px NDLOCR-Lite and PaddleOCR backends, their CLI
+  options, configuration fields, automatic enhanced re-recognition and
+  related modules/dependencies.
+- **Configuration schema 5.** Schema 4→5 first backs up the old file, then
+  removes retired OCR keys and pins `ocr.backend=ndlocr48`; API key ciphertext
+  and other settings are preserved. `CONFIG_SCHEMA_VERSION=5`.
+- **OCR environment installer.** `scripts/install_ndlocr48.py` creates an
+  isolated OCR virtual environment from the persistent base Python with
+  pinned model/source files and SHA-256 checks. Detection uses ONNX Runtime
+  CPU; the 48px recognizer uses PyTorch on CUDA when available, otherwise
+  CPU. The main environment keeps minimal dependencies.
+- **Quality flow.** Low-confidence pages are marked `blocking_review`;
+  short pages are marked `length_review` or, when high-confidence and
+  plausible, non-blocking `short_page`. No enhanced image variants or
+  automatic re-recognition are generated.
+
+## 1.8.0 — 2026-12-28
+
+- **Combined `ndlocr48` engine.** NDLOCR-Lite 2.0.0 detects text lines,
+  layout and reading order; the 48px AR recognizer from
+  `manga-image-translator` recognizes each line from the original page with
+  coordinates preserved. Installer selects CPU/CUDA builds, verifies model
+  files and records a pinned algorithm signature. Configuration, CLI,
+  manifest signature and GUI/About defaults updated.
+
+## 1.7.0 — 2026-12-28
+
+- **Local NDLOCR-Lite OCR.** Replaced the PaddleOCR default with an isolated
+  local NDLOCR-Lite worker (JSON-lines protocol, Unicode paths, folio/page
+  number filtering) to improve vertical Japanese punctuation and small kana.
+- **Translation prompt v4.** Added dialogue/quote/speaker and
+  idiom/context rules; paragraph-merge prompt strengthened against merging
+  different speakers.
+
+## 1.6.6 — 2026-12-27
+
+- **Pronoun evidence rule.** Main translation prompt v3 only uses he/she
+  pronouns when supported by explicit source facts, reliable forms of
+  address or human-authored book notes.
+- **Context default 100 + schema 4.** `translation.context_paragraphs`
+  defaults to 100; schema 3→4 upgrades only the old explicit default 50.
+- **Character notes template.** Added
+  [`examples/character-notes.template.md`](examples/character-notes.template.md);
+  notes are human-maintained and never auto-generated.
+- **Translation benchmark tool.** Added an offline fixed-sample regression
+  benchmark with source hashes, pre-registered regex checks and manual review
+  lists.
+- **Audit fix.** Short aliases fully covered by a longer glossary form no
+  longer cause false missing-target warnings.
+
+## 1.6.5 — 2026-12-27
+
+- **Glossary generation v4.** Added candidate extraction, final generation
+  and high-risk review stages; coverage expanded to recurring domain terms
+  and ambiguous names; Wikipedia search limited to Japanese and Chinese
+  Wikipedia.
+- **Reasoning default `max`.** Main translation and automatic glossary use
+  `reasoning_mode=max` by default.
+- **Candidate review flow.** Translation can optionally extract glossary
+  candidates to a pending JSONL file; approval is explicit and never
+  overwrites existing entries.
+
+## 1.6.4 — 2026-12-27
+
+- **Search-only Wikipedia evidence.** Automatic glossary uses Search
+  `need_content=true` with a strict `ja.wikipedia.org` / `zh.wikipedia.org`
+  host whitelist; the Fetch path is no longer used by glossary generation.
+
+## 1.6.3–1.6.0 — 2026-12-27
+
+- **DeepSeek-only model policy (1.6.0).** Translation and glossary generation
+  use DeepSeek's OpenAI-compatible Chat Completions API with
+  `deepseek-flash` / `deepseek-v4-pro`; legacy providers are migrated to
+  DeepSeek settings.
+- **Parse-then-glossary stage (1.6.0).** Glossary generation runs after OCR
+  parsing and before translation, can be disabled via
+  `glossary_generation.enabled` or `--no-auto-glossary`, and never overwrites
+  manual glossaries.
+- **Proofreading workflow removed (1.6.1).** Machine-only translation
+  snapshots are retained for `--export-only`; no human review fields or
+  import path remain.
+- **Paragraph merge anchor overlap (1.6.2).** Adjacent merge batches share
+  one anchor block so paragraphs spanning a batch boundary can be joined;
+  layout/cache schema is versioned and `--export-only` replays saved layout.
+- **Robust restart and validation (1.6.3).** Translation caches are keyed by
+  source, glossary, model, prompt, temperature and context; audit/retry
+  workflows report failures visibly and never cache invalid output.
+
+## Earlier releases
+
+- Established the folder-input, serial OCR → cleanup → translation → Markdown
+  pipeline; the Godot 4.7 desktop GUI and Python WebSocket backend; SQLite
+  translation cache; versioned prompt bundles; glossary JSON/text formats;
+  deterministic `[BLK:n]` validation; DPAPI-encrypted API keys; and offline
+  unit/protocol tests. Internal development records and acceptance reports
+  are not distributed with this repository.
