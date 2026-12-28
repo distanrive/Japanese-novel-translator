@@ -51,9 +51,11 @@ All notable changes to Japanese Novel Translator are recorded here. The root
 - **Copyright and acceptable-use notice.** Added [`COPYRIGHT.md`](COPYRIGHT.md)
   and a prominent README section. Users must own or be authorized to process
   the input materials and output text, have full control over their use, and
-  bear the risks and third-party claims arising from their use; the software
-  license does not grant rights to input or output text. `scripts/check_release.py`
-  now requires this notice.
+  bear all consequences and third-party claims arising from their use.
+  Prohibited uses, third-party model/API responsibility, loss allocation and
+  team/organization compliance duties are stated explicitly; the software
+  license does not grant rights to input or output text.
+  `scripts/check_release.py` now requires this notice.
 
 ## 2.0.1 — 2026-12-28
 
