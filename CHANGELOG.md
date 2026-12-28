@@ -174,5 +174,4 @@ All notable changes to Japanese Novel Translator are recorded here. The root
   pipeline; the Godot 4.7 desktop GUI and Python WebSocket backend; SQLite
   translation cache; versioned prompt bundles; glossary JSON/text formats;
   deterministic `[BLK:n]` validation; DPAPI-encrypted API keys; and offline
-  unit/protocol tests. Internal development records and acceptance reports
-  are not distributed with this repository.
+  unit/protocol tests.
