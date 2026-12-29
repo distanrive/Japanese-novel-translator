@@ -28,7 +28,12 @@ from .api_providers import (
     normalize_provider,
     provider_requires_api_key,
 )
-from .config import DEFAULT_MAX_OUTPUT_TOKENS, AppConfig, resolve_api_key
+from .config import (
+    DEFAULT_MAX_OUTPUT_TOKENS,
+    MAX_CONCURRENCY,
+    AppConfig,
+    resolve_api_key,
+)
 from .errors import ApiError, PipelineCancelled, ResponseTruncated
 from .reasoning import (
     DEFAULT_REASONING_MODE,
@@ -467,6 +472,11 @@ class ApiClient:
         )
         self.stop_event = stop_event
         self.on_log = on_log
+        # A single client is shared by concurrent translation chunks.  httpx's
+        # Client is safe to use from multiple threads; keep the mutable
+        # counters and callback delivery serialized as well.
+        self._state_lock = threading.Lock()
+        self._log_lock = threading.RLock()
         self.calls = 0
         self.search_calls = 0
         self.fetch_calls = 0
@@ -480,6 +490,13 @@ class ApiClient:
             timeout=httpx.Timeout(self.timeout_seconds),
             follow_redirects=True,
             headers={"User-Agent": "Japanese-novel-translator/1.0"},
+            # httpx defaults to 100 connections, which would silently queue
+            # workers when the configured translation/merge concurrency is
+            # higher.  Keep the pool at least as wide as the configurable cap.
+            limits=httpx.Limits(
+                max_connections=MAX_CONCURRENCY,
+                max_keepalive_connections=min(64, MAX_CONCURRENCY),
+            ),
         )
 
     @classmethod
@@ -515,7 +532,8 @@ class ApiClient:
         if self.on_log is None:
             return
         try:
-            self.on_log(message)
+            with self._log_lock:
+                self.on_log(message)
         except Exception:  # noqa: BLE001 - logging must never break translation
             pass
 
@@ -1072,9 +1090,10 @@ class ApiClient:
                 raise _BadResponse("响应缺少 candidates")
 
     def _record_usage(self, updates: dict[str, int]) -> None:
-        for key, value in updates.items():
-            if isinstance(value, int):
-                self.usage[key] = int(self.usage.get(key, 0)) + value
+        with self._state_lock:
+            for key, value in updates.items():
+                if isinstance(value, int):
+                    self.usage[key] = int(self.usage.get(key, 0)) + value
 
     # ------------------------------------------------------------ public: complete
 
@@ -1110,7 +1129,8 @@ class ApiClient:
                     )
                 if not text.strip():
                     raise _EmptyResponse("API 返回了空译文")
-                self.calls += 1
+                with self._state_lock:
+                    self.calls += 1
                 return text
             except ResponseTruncated:
                 raise
@@ -1141,7 +1161,8 @@ class ApiClient:
                     attempt,
                     max_wait_seconds=self.max_retry_wait_seconds,
                 )
-                self.retry_delays.append(delay)
+                with self._state_lock:
+                    self.retry_delays.append(delay)
                 self._log(
                     f"{self.label} API 请求失败（第 {attempt + 1}/{self.retries + 1} 次，"
                     f"{last_error.kind}）；{delay:.2f} 秒后重试。详情：{last_error}"
@@ -1193,7 +1214,8 @@ class ApiClient:
                     attempt,
                     max_wait_seconds=self.max_retry_wait_seconds,
                 )
-                self.retry_delays.append(delay)
+                with self._state_lock:
+                    self.retry_delays.append(delay)
                 self._log(
                     f"{self.label} API 请求失败（第 {attempt + 1}/{self.retries + 1} 次，"
                     f"{last_error.kind}）；{delay:.2f} 秒后重试。详情：{last_error}"
@@ -1247,8 +1269,9 @@ class ApiClient:
                 provider=self.provider,
                 protocol=self.protocol,
             )
-        self.search_calls += 1
-        self.calls += 1
+        with self._state_lock:
+            self.search_calls += 1
+            self.calls += 1
         return [item for item in results if isinstance(item, dict)]
 
     def fetch_url(self, url: str) -> dict[str, str]:
@@ -1276,8 +1299,9 @@ class ApiClient:
                 provider=self.provider,
                 protocol=self.protocol,
             )
-        self.fetch_calls += 1
-        self.calls += 1
+        with self._state_lock:
+            self.fetch_calls += 1
+            self.calls += 1
         return {"title": title, "content": content}
 
     # ------------------------------------------------------------ public: probe

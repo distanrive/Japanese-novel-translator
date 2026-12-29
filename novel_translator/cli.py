@@ -118,6 +118,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-source-chars", type=int, help="单个翻译分块的最大日文源文字符数")
     parser.add_argument("--max-blocks", type=int, help="单个翻译分块的最大文本块数")
     parser.add_argument(
+        "--translation-concurrency",
+        type=int,
+        help="主翻译同时进行的请求数（1–256，默认 64；1=串行）",
+    )
+    parser.add_argument(
         "--reasoning-mode",
         choices=list(DEEPSEEK_REASONING_MODES),
         help="覆盖主翻译的 DeepSeek 思考设置（off 关闭；low/high/max；默认 max）",
@@ -152,6 +157,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--merge-batch-blocks",
         type=int,
         help="段落合并每批最多输入多少个文本块（1–200）",
+    )
+    parser.add_argument(
+        "--merge-concurrency",
+        type=int,
+        help="段落合并同时进行的批次数（1–256，默认 64；1=串行）",
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
@@ -202,6 +212,8 @@ def _apply_merge_overrides(config, args) -> None:
         merge.reasoning_mode = args.merge_reasoning_mode
     if args.merge_batch_blocks is not None:
         merge.batch_blocks = args.merge_batch_blocks
+    if args.merge_concurrency is not None:
+        merge.concurrency = args.merge_concurrency
     if args.merge_paragraphs:
         merge.enabled = True
     if args.no_merge_paragraphs:
@@ -393,6 +405,8 @@ def main(argv: list[str] | None = None) -> int:
         config.translation.max_source_chars = args.max_source_chars
     if args.max_blocks is not None:
         config.translation.max_blocks = args.max_blocks
+    if args.translation_concurrency is not None:
+        config.translation.concurrency = args.translation_concurrency
     _apply_merge_overrides(config, args)
     config.normalize()
 

@@ -68,6 +68,7 @@
   "translation": {
     "max_source_chars": 9000,
     "max_blocks": 200,
+    "concurrency": 64,
     "glossary_path": "",
     "context_paragraphs": 100,
     "series_glossary_path": "",
@@ -87,7 +88,8 @@
     "model": "",
     "reasoning_mode": "high",
     "reasoning_budget_tokens": 0,
-    "batch_blocks": 60
+    "batch_blocks": 60,
+    "concurrency": 64
   },
   "runtime": {
     "last_input_dir": "",

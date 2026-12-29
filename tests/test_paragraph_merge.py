@@ -4,6 +4,7 @@ import json
 import os
 import re
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -44,21 +45,24 @@ class FakeMergeClient:
     def __init__(self, plan=None, *, error: Exception | None = None) -> None:
         self.plan = plan
         self.error = error
+        self._lock = threading.Lock()
         self.calls = 0
         self.usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         self.requests: list[str] = []
 
     def complete(self, system_prompt, user_prompt, history=None):
-        self.calls += 1
-        self.requests.append(user_prompt)
-        self.usage["prompt_tokens"] += 10
-        self.usage["completion_tokens"] += 3
-        self.usage["total_tokens"] += 13
+        with self._lock:
+            self.calls += 1
+            call_number = self.calls
+            self.requests.append(user_prompt)
+            self.usage["prompt_tokens"] += 10
+            self.usage["completion_tokens"] += 3
+            self.usage["total_tokens"] += 13
         if self.error is not None:
             raise self.error
         ids = [int(value) for value in re.findall(r"\[BLK:(\d+)\]", user_prompt)]
         if self.plan is not None:
-            groups = self.plan(ids, self.calls)
+            groups = self.plan(ids, call_number)
         else:
             groups = [[value] for value in ids]
         return json.dumps({"groups": groups}, ensure_ascii=False)
@@ -382,6 +386,7 @@ class ParagraphMergeEngineTests(unittest.TestCase):
         document = make_doc(["第一句。", "第二句。", "第三句。", "第四句。"])
         config = self._config()
         config.paragraph_merge.batch_blocks = 2
+        config.paragraph_merge.concurrency = 1
         cache_path = self.cache
         seen_before_second_call: list[int] = []
 
@@ -424,6 +429,7 @@ class ParagraphMergeEngineTests(unittest.TestCase):
         document = make_doc(["第一句。", "第二句。", "第三句。", "第四句。"])
         config = self._config()
         config.paragraph_merge.batch_blocks = 3
+        config.paragraph_merge.concurrency = 1
         seen: list[list[int]] = []
 
         def plan(ids, call):
@@ -499,6 +505,7 @@ class ParagraphMergeEngineTests(unittest.TestCase):
         document = make_doc(["第一句。", "第二句。", "第三句。", "第四句。", "第五句。"])
         config = self._config()
         config.paragraph_merge.batch_blocks = 2
+        config.paragraph_merge.concurrency = 1
         client = FakeMergeClient(
             error=ApiError("invalid API key", kind="auth", retryable=False)
         )
@@ -519,6 +526,7 @@ class ParagraphMergeEngineTests(unittest.TestCase):
         document = make_doc(["第一句。", "第二句。", "第三句。", "第四句。", "第五句。"])
         config = self._config()
         config.paragraph_merge.batch_blocks = 2
+        config.paragraph_merge.concurrency = 1
         client = FakeMergeClient(error=RuntimeError("gateway timeout"))
         summary = merge_paragraphs(
             document,
@@ -570,9 +578,11 @@ class ParagraphMergeEngineTests(unittest.TestCase):
             seen.append(list(ids))
             return [ids]
 
+        config = self._config()
+        config.paragraph_merge.concurrency = 1
         merge_paragraphs(
             document,
-            self._config(),
+            config,
             FakeMergeClient(plan),
             layout_path=self.layout,
             cache_path=self.cache,
@@ -581,6 +591,240 @@ class ParagraphMergeEngineTests(unittest.TestCase):
         # Groups never include the heading or cross the image.
         groups = json.loads(self.layout.read_text(encoding="utf-8"))["groups"]
         self.assertEqual(groups, [[0], [1, 2], [3, 4]])
+
+    def test_batches_overlap_and_stitch_in_original_order(self) -> None:
+        document = make_doc(["第一句。", "第二句。", "第三句。", "第四句。"])
+        config = self._config()
+        config.paragraph_merge.batch_blocks = 3
+        config.paragraph_merge.concurrency = 2
+
+        class BarrierClient(FakeMergeClient):
+            def __init__(self, plan) -> None:
+                super().__init__(plan)
+                self.barrier = threading.Barrier(2, timeout=5)
+                self.second_done = threading.Event()
+                self.active = 0
+                self.max_active = 0
+                self._active_lock = threading.Lock()
+
+            def complete(self, system_prompt, user_prompt, history=None):
+                with self._active_lock:
+                    self.active += 1
+                    self.max_active = max(self.max_active, self.active)
+                try:
+                    self.barrier.wait()
+                    ids = [
+                        int(value)
+                        for value in re.findall(r"\[BLK:(\d+)\]", user_prompt)
+                    ]
+                    if ids == [0, 1, 2]:
+                        # The later batch finishes first; stitching must still
+                        # use original batch order.
+                        if not self.second_done.wait(timeout=5):
+                            raise AssertionError("second batch did not complete")
+                    groups = super().complete(system_prompt, user_prompt, history)
+                    if ids == [2, 3]:
+                        self.second_done.set()
+                    return groups
+                finally:
+                    with self._active_lock:
+                        self.active -= 1
+
+        def plan(ids, call):
+            if ids == [0, 1, 2]:
+                return [[0], [1, 2]]
+            if ids == [2, 3]:
+                return [[2, 3]]
+            raise AssertionError(f"unexpected batch {ids}")
+
+        client = BarrierClient(plan)
+        summary = merge_paragraphs(
+            document,
+            config,
+            client,
+            layout_path=self.layout,
+            cache_path=self.cache,
+        )
+        self.assertEqual(client.max_active, 2)
+        self.assertEqual(client.calls, 2)
+        self.assertEqual(summary.concurrency, 2)
+        self.assertEqual(summary.paragraphs, 2)
+        self.assertEqual(summary.merged_blocks, 2)
+        self.assertEqual(summary.overlap_joins, 1)
+        self.assertEqual(summary.failed_batches, 0)
+        self.assertEqual(
+            [block.paragraph_group for block in document.text_blocks()],
+            [0, 1, 1, 1],
+        )
+        cache_payload = json.loads(self.cache.read_text(encoding="utf-8"))
+        self.assertEqual(len(cache_payload["entries"]), 2)
+
+    def test_concurrent_fatal_error_stops_new_batches(self) -> None:
+        document = make_doc(
+            ["第一句。", "第二句。", "第三句。", "第四句。", "第五句。"]
+        )
+        config = self._config()
+        config.paragraph_merge.batch_blocks = 2
+        config.paragraph_merge.concurrency = 2
+        client = FakeMergeClient(
+            error=ApiError("invalid API key", kind="auth", retryable=False)
+        )
+        summary = merge_paragraphs(
+            document,
+            config,
+            client,
+            layout_path=self.layout,
+            cache_path=self.cache,
+        )
+        self.assertEqual(client.calls, 2)
+        self.assertEqual(summary.failed_batches, 4)
+        self.assertEqual(summary.paragraphs, 5)
+        self.assertTrue(any("提前停止" in warning for warning in summary.warnings))
+        self.assertTrue(any("其余 2 批" in warning for warning in summary.warnings))
+
+    def test_failure_stop_uses_original_batch_order_under_concurrency(self) -> None:
+        document = make_doc([f"第{i}句。" for i in range(8)])
+        config = self._config()
+        config.paragraph_merge.batch_blocks = 2
+        config.paragraph_merge.concurrency = 2
+
+        class OrderedFailureClient(FakeMergeClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self.first_failed = threading.Event()
+                self.seen_starts: list[int] = []
+
+            def complete(self, system_prompt, user_prompt, history=None):
+                ids = [
+                    int(value)
+                    for value in re.findall(r"\[BLK:(\d+)\]", user_prompt)
+                ]
+                with self._lock:
+                    self.calls += 1
+                    self.requests.append(user_prompt)
+                    self.seen_starts.append(ids[0])
+                if ids[0] == 0:
+                    self.first_failed.set()
+                    raise RuntimeError("batch 0 failed")
+                if ids[0] == 1:
+                    # The success in the middle must be observed before the
+                    # ordered failure run can be decided.
+                    if not self.first_failed.wait(timeout=5):
+                        raise AssertionError("first batch did not fail")
+                    return json.dumps({"groups": [[value] for value in ids]})
+                if ids[0] in {2, 3}:
+                    raise RuntimeError(f"batch {ids[0]} failed")
+                raise AssertionError(f"unexpected over-dispatch of batch {ids[0]}")
+
+        client = OrderedFailureClient()
+        summary = merge_paragraphs(
+            document,
+            config,
+            client,
+            layout_path=self.layout,
+            cache_path=self.cache,
+        )
+        # Serial order is fail, success, fail, fail -> stop after batch 4.
+        # Completion order was fail, fail before the delayed success.
+        self.assertEqual(sorted(client.seen_starts), [0, 1, 2, 3])
+        self.assertEqual(len(client.seen_starts), 4)
+        self.assertEqual(summary.failed_batches, 6)
+        self.assertEqual(summary.paragraphs, 8)
+        self.assertTrue(any("连续 2 批失败" in warning for warning in summary.warnings))
+
+    def test_buffered_out_of_order_failures_wait_for_the_prefix(self) -> None:
+        document = make_doc([f"第{i}句。" for i in range(8)])
+        config = self._config()
+        config.paragraph_merge.batch_blocks = 2
+        config.paragraph_merge.concurrency = 3
+
+        class BufferedFailureClient(FakeMergeClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self.seen_starts: list[int] = []
+                self.failures_seen = 0
+                self.both_failed = threading.Event()
+
+            def complete(self, system_prompt, user_prompt, history=None):
+                ids = [
+                    int(value)
+                    for value in re.findall(r"\[BLK:(\d+)\]", user_prompt)
+                ]
+                with self._lock:
+                    self.calls += 1
+                    self.requests.append(user_prompt)
+                    self.seen_starts.append(ids[0])
+                    if ids[0] in {0, 2}:
+                        self.failures_seen += 1
+                        if self.failures_seen == 2:
+                            self.both_failed.set()
+                if ids[0] in {0, 2, 3}:
+                    raise RuntimeError(f"batch {ids[0]} failed")
+                if ids[0] == 1:
+                    # Batches 1 and 3 fail before the middle success returns.
+                    if not self.both_failed.wait(timeout=5):
+                        raise AssertionError("out-of-order failures did not arrive")
+                    return json.dumps({"groups": [[value] for value in ids]})
+                raise AssertionError(f"unexpected batch {ids[0]}")
+
+        client = BufferedFailureClient()
+        summary = merge_paragraphs(
+            document,
+            config,
+            client,
+            layout_path=self.layout,
+            cache_path=self.cache,
+        )
+        # Ordered results are F,S,F,F -> stop after the 4th requested batch.
+        self.assertEqual(sorted(client.seen_starts), [0, 1, 2, 3])
+        self.assertEqual(summary.failed_batches, 6)
+        self.assertEqual(summary.paragraphs, 8)
+        self.assertTrue(any("连续 2 批失败" in warning for warning in summary.warnings))
+
+    def test_truncation_does_not_count_or_reset_a_failure_streak(self) -> None:
+        document = make_doc([f"第{i}句。" for i in range(8)])
+        config = self._config()
+        config.paragraph_merge.batch_blocks = 2
+        config.paragraph_merge.concurrency = 1
+
+        class MixedFailureClient(FakeMergeClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self.seen_starts: list[int] = []
+
+            def complete(self, system_prompt, user_prompt, history=None):
+                ids = [
+                    int(value)
+                    for value in re.findall(r"\[BLK:(\d+)\]", user_prompt)
+                ]
+                with self._lock:
+                    self.seen_starts.append(ids[0])
+                if ids[0] == 1:
+                    with self._lock:
+                        self.calls += 1
+                        self.requests.append(user_prompt)
+                    raise ResponseTruncated("simulated truncation")
+                if ids[0] in {0, 2}:
+                    with self._lock:
+                        self.calls += 1
+                        self.requests.append(user_prompt)
+                    raise RuntimeError(f"batch {ids[0]} failed")
+                raise AssertionError(f"unexpected batch {ids[0]}")
+
+        client = MixedFailureClient()
+        summary = merge_paragraphs(
+            document,
+            config,
+            client,
+            layout_path=self.layout,
+            cache_path=self.cache,
+        )
+        # Truncation neither increments nor resets the consecutive-failure
+        # rule, so batch 3 is still tried and triggers the ordered stop.
+        self.assertEqual(summary.failed_batches, 7)
+        self.assertEqual(summary.paragraphs, 8)
+        self.assertEqual(sorted(client.seen_starts), [0, 1, 2])
+        self.assertTrue(any("连续 2 批失败" in warning for warning in summary.warnings))
 
     def test_saved_layout_rejects_changed_text_or_settings(self) -> None:
         original = make_doc(["第一句。", "第二句。"])

@@ -3,6 +3,64 @@
 All notable changes to Japanese Novel Translator are recorded here. The root
 [`version`](version) file remains the single version source.
 
+## 2.2.0 — 2026-12-29
+
+- **In-book translation concurrency.** The main translation now runs a bounded
+  window of independent chunks (`translation.concurrency`, default **64**,
+  allowed 1–256; 1 restores strict serial execution). Each worker keeps the
+  existing prompt, glossary, context, reasoning, audit and cache-key rules;
+  the calling thread commits each completed chunk's disjoint blocks and rebuilds
+  report rows in original chunk order.
+  Identical chunk fingerprints are serialized per fingerprint and share the
+  first success or terminal failure, so concurrent duplicates do not issue a
+  second cache-miss request; multiple failures are reported deterministically
+  (lowest chunk index raised, additional failures logged).
+  A failed chunk stops scheduling new chunks and is re-raised after in-flight
+  work drains. The default follows the verified DeepScribe-style bounded pool;
+  the effective concurrency is capped by the number of chunks.
+- **In-book paragraph-merge concurrency.** Merge batches now run through a
+  bounded pool (`paragraph_merge.concurrency`, default **64**, allowed 1–256).
+  Batch prompts remain independent; anchor stitching still runs in original
+  batch index order after results are collected. Cache hits, per-batch
+  fallback, truncation handling, consecutive-failure/fatal-error early stop,
+  progress, warnings and summary counts remain visible. Unsent batches after
+  an early stop are still recorded as failed fallbacks. Consecutive
+  non-truncation failures are evaluated against the original batch-index
+  prefix (truncation neither counts nor resets); while an unresolved failure
+  streak exists, dispatch pauses and advances only the next batch needed to
+  decide it. The historical serial semantics are retained when concurrency is
+  set to 1; with multiple workers, already in-flight batches can still finish,
+  and a success can refill a free slot before a slower earlier failure is
+  observed. After such a failure is observed, the gate stops further
+  speculative dispatch until the ordered prefix resolves.
+- **Thread-safety hardening for shared state.** `TranslationCache` now uses a
+  locked SQLite connection (`check_same_thread=False`), the paragraph-merge
+  cache locks its in-memory entries and saves, `ApiClient` serializes call,
+  usage and retry-stat updates and log callbacks (and widens the httpx
+  connection pool to the configurable cap), and `Reporter` serializes run-log
+  writes and UI callbacks. Translation and merge services keep callback and
+  counter locks where needed. No prompt, reasoning, context, cache-fingerprint
+  or output-contract changes were made.
+- **Configuration, CLI and GUI.** Added `translation.concurrency` and
+  `paragraph_merge.concurrency` to the sample config and configuration
+  normalization, CLI (`--translation-concurrency`, `--merge-concurrency`),
+  Godot config page, backend whitelist and GUI contract tests. Existing
+  configs without these fields load with the default 64. Reports and run logs
+  record the effective concurrency. `CONFIG_SCHEMA_VERSION` stays 5.
+- **Scope.** This release adds concurrency within one book and stage only.
+  OCR remains serial; automatic glossary generation still precedes and gates
+  translation; translation and paragraph merge still do not overlap; CLI/GUI
+  job queues remain serial across books; chapter splitting is still out of
+  scope. Account concurrency limits are admission limits, not a guarantee of
+  constant per-request speed; docs recommend lowering concurrency if 429s,
+  queueing or latency appear.
+- **Verification.** Offline suite **352 tests OK** (1 skipped: OpenCV crop test
+  in the minimal environment); `scripts/check_release.py`, `uv lock --check`,
+  `compileall`, ruff F401/F811/F821/F841 and `git diff --check` passed. An
+  independent read-only subagent review was commissioned; its findings and
+  re-review are recorded in `docs/continuation-prompt.md`. No real
+  DeepSeek/OCR calls were made and real config/Key/outputs were not modified.
+
 ## 2.1.0 — 2026-12-28
 
 - **OCR reading order is trusted end to end.** `ndlocr48` assigns

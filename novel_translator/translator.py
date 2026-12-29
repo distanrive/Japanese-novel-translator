@@ -10,6 +10,7 @@ import hashlib
 import json
 import threading
 import time  # noqa: F401 - kept so old tests can patch translator.time.sleep
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -119,6 +120,7 @@ class TranslationSummary:
     total_blocks: int
     translated_blocks: int
     chunks: int
+    concurrency: int
     cache_hits: int
     api_calls: int
     rows: list[ChunkReport] = field(default_factory=list)
@@ -282,11 +284,36 @@ class TranslationService:
         self._cache_hits = 0
         self._total_blocks = 0
         self._context_markers: dict[int, str] = {}
+        # Chunk workers share the cache, API client, progress counters and
+        # log callback.  The cache/client hold their own locks; these locks
+        # protect this service's own counters and user callback.
+        self._stats_lock = threading.Lock()
+        self._log_lock = threading.RLock()
+        # Identical chunk fingerprints can occur (for example repeated source
+        # blocks with context disabled).  Serialize cache-miss/request/cache-
+        # write per fingerprint so concurrent workers share one paid request,
+        # matching what the serial cache naturally did.
+        self._fingerprint_locks: dict[str, threading.Lock] = {}
+        self._fingerprint_failures: dict[str, BaseException] = {}
+        self._fingerprint_locks_guard = threading.Lock()
 
     # ---------------------------------------------------------------- helpers
     def _log(self, message: str) -> None:
         if self.on_log:
-            self.on_log(message)
+            with self._log_lock:
+                self.on_log(message)
+
+    def _record_cache_hit(self) -> None:
+        with self._stats_lock:
+            self._cache_hits += 1
+
+    def _lock_for_fingerprint(self, fingerprint: str) -> threading.Lock:
+        with self._fingerprint_locks_guard:
+            lock = self._fingerprint_locks.get(fingerprint)
+            if lock is None:
+                lock = threading.Lock()
+                self._fingerprint_locks[fingerprint] = lock
+            return lock
 
     def _check_cancel(self) -> None:
         if self.stop_event is not None and self.stop_event.is_set():
@@ -551,6 +578,49 @@ class TranslationService:
             reasoning_budget_tokens=self.reasoning_budget_tokens,
             reasoning_request=self.reasoning if explicit_reasoning else None,
         )
+        with self._lock_for_fingerprint(fingerprint):
+            prior_failure = self._fingerprint_failures.get(fingerprint)
+            if prior_failure is not None:
+                raise prior_failure
+            try:
+                return self._translate_chunk_locked(
+                    blocks,
+                    context_before,
+                    context_after,
+                    source_texts=source_texts,
+                    label=label,
+                    glossary_text=glossary_text,
+                    before_text=before_text,
+                    after_text=after_text,
+                    fingerprint=fingerprint,
+                    allow_cache_write=allow_cache_write,
+                )
+            except BaseException as exc:
+                # Serial translation aborts on the first chunk error.  Share
+                # that terminal failure with duplicates of this fingerprint
+                # instead of paying for the same failing request again.
+                self._fingerprint_failures[fingerprint] = exc
+                raise
+
+    def _translate_chunk_locked(
+        self,
+        blocks: list[TextBlock],
+        context_before: list[str],
+        context_after: list[str],
+        *,
+        source_texts: list[str],
+        label: str,
+        glossary_text: str,
+        before_text: str,
+        after_text: str,
+        fingerprint: str,
+        allow_cache_write: bool = True,
+    ) -> _ChunkTranslation:
+        """Cache/API body; caller holds the per-fingerprint lock."""
+
+        # A worker may have waited behind another worker with the same
+        # fingerprint; check cancellation again after acquiring that lock.
+        self._check_cancel()
         cached_entry = self.cache.get_entry(fingerprint)
         cached = cached_entry[0] if cached_entry is not None else None
         cached_metadata = cached_entry[1] if cached_entry is not None else {}
@@ -559,12 +629,12 @@ class TranslationService:
             if cached_audit.passed:
                 cached_issues = self._consistency_issues(blocks, cached)
                 if not cached_issues:
-                    self._cache_hits += 1
+                    self._record_cache_hit()
                     self._log(f"{label}：使用已缓存译文")
                     return _ChunkTranslation(cached, True)
                 unresolved = self._issue_messages(cached_issues)
                 if cached_metadata.get("consistency_reviewed"):
-                    self._cache_hits += 1
+                    self._record_cache_hit()
                     self._log(
                         f"{label}：使用已缓存译文（保留 {len(unresolved)} 项一致性待复核）"
                     )
@@ -791,16 +861,58 @@ class TranslationService:
         )
 
     # ---------------------------------------------------------------- public
+    def _chunk_report(
+        self,
+        index: int,
+        chunk: list[TextBlock],
+        audit: Any,
+        result: _ChunkTranslation,
+    ) -> ChunkReport:
+        """Build the deterministic per-chunk report after its result is final."""
+
+        return ChunkReport(
+            index=index,
+            block_start=chunk[0].block_id + 1,
+            block_end=chunk[-1].block_id + 1,
+            source_chars=audit.source_chars,
+            translation_chars=audit.translation_chars,
+            length_ratio=audit.length_ratio,
+            kana_count=audit.kana_count,
+            copied_source_lines=audit.copied_source_lines,
+            status=audit.status,
+            flags=list(audit.flags),
+            cache_hit=result.used_cache,
+            model=self.model,
+            prompt_version=self.prompt.version,
+            provider=self.provider,
+            protocol=self.protocol,
+            prompt_hash=self.prompt.prompt_hash,
+            prompt_source=self.prompt.source_path,
+            style_notes_hash=self.style_notes_hash,
+            reasoning_mode=self.reasoning_mode,
+            reasoning_budget_tokens=self.reasoning_budget_tokens,
+            reasoning_effective=self.reasoning_effective,
+            context_paragraphs=self.context_paragraphs,
+            consistency_repaired=result.consistency_repaired,
+            consistency_unresolved=list(result.consistency_unresolved),
+        )
+
     def translate(self, document: Document) -> TranslationSummary:
         blocks = document.text_blocks()
         self._context_markers = _build_context_markers(document)
         self._total_blocks = len(blocks)
         self._cache_hits = 0
+        # A TranslationService instance may be reused; fingerprint locks and
+        # shared failures are scoped to this translate() invocation.
+        with self._fingerprint_locks_guard:
+            self._fingerprint_locks.clear()
+            self._fingerprint_failures.clear()
         if not blocks:
             return TranslationSummary(
                 total_blocks=0,
                 translated_blocks=0,
                 chunks=0,
+                concurrency=0,
                 cache_hits=0,
                 api_calls=int(getattr(self.client, "calls", 0)),
                 rows=[],
@@ -823,78 +935,133 @@ class TranslationService:
             max_source_chars=self.config.translation.max_source_chars,
             max_blocks=self.config.translation.max_blocks,
         )
-        rows: list[ChunkReport] = []
+        # Chunks only read immutable source/context/glossary data and use
+        # independent cache keys.  Prepare their descriptors on the calling
+        # thread, run a bounded window concurrently, and commit each returned
+        # chunk's disjoint blocks on the calling thread.  Rows are rebuilt in
+        # original chunk order before the summary is returned.
+        chunk_specs: list[tuple[int, list[TextBlock], list[str], list[str]]] = []
         chunk_start = 0
         for index, chunk in enumerate(chunks, start=1):
-            self._check_cancel()
             chunk_end = chunk_start + len(chunk)
             context_before, context_after = self._context_for_chunk(
                 blocks, chunk_start, chunk_end
             )
-            result = self._translate_chunk(
-                chunk, context_before, context_after
-            )
-            translated = result.blocks
-            used_cache = result.used_cache
-            if len(translated) != len(chunk):
-                raise TranslationError(f"翻译结果块数量不一致（{self._chunk_label(chunk)}）")
-            for block, text in zip(chunk, translated):
-                block.translated = text
-            source_texts = [block.text for block in chunk]
-            audit = audit_blocks(source_texts, translated)
-            if not audit.passed:
-                raise TranslationError(
-                    f"{self._chunk_label(chunk)}：最终译文未通过校验（{'; '.join(audit.flags)}）"
-                )
-            self._log(
-                f"翻译完成 {index}/{len(chunks)}：{self._chunk_label(chunk)}，"
-                f"字符 {audit.source_chars}→{audit.translation_chars}"
-                + ("（缓存）" if used_cache else "")
-                + (
-                    f"，一致性定向修正 {result.consistency_repaired} 段"
-                    if result.consistency_repaired
-                    else ""
-                )
-            )
-            rows.append(
-                ChunkReport(
-                    index=index,
-                    block_start=chunk[0].block_id + 1,
-                    block_end=chunk[-1].block_id + 1,
-                    source_chars=audit.source_chars,
-                    translation_chars=audit.translation_chars,
-                    length_ratio=audit.length_ratio,
-                    kana_count=audit.kana_count,
-                    copied_source_lines=audit.copied_source_lines,
-                    status=audit.status,
-                    flags=list(audit.flags),
-                    cache_hit=used_cache,
-                    model=self.model,
-                    prompt_version=self.prompt.version,
-                    provider=self.provider,
-                    protocol=self.protocol,
-                    prompt_hash=self.prompt.prompt_hash,
-                    prompt_source=self.prompt.source_path,
-                    style_notes_hash=self.style_notes_hash,
-                    reasoning_mode=self.reasoning_mode,
-                    reasoning_budget_tokens=self.reasoning_budget_tokens,
-                    reasoning_effective=self.reasoning_effective,
-                    context_paragraphs=self.context_paragraphs,
-                    consistency_repaired=result.consistency_repaired,
-                    consistency_unresolved=list(result.consistency_unresolved),
-                )
-            )
+            chunk_specs.append((index, chunk, context_before, context_after))
             chunk_start = chunk_end
-            self._progress(
-                index,
-                len(chunks),
-                f"{get_provider(self.provider).label} 翻译 {index} / {len(chunks)} 段"
-                f"（{self._chunk_label(chunk)}）",
+        workers = min(
+            max(1, int(self.config.translation.concurrency)),
+            len(chunks),
+        )
+        rows_by_index: dict[int, ChunkReport] = {}
+        completed = 0
+        next_spec = 0
+        errors_by_index: dict[int, BaseException] = {}
+        in_flight: dict[Any, tuple[int, list[TextBlock]]] = {}
+        executor = ThreadPoolExecutor(
+            max_workers=workers,
+            thread_name_prefix="jnt-translate",
+        )
+
+        def submit_next() -> None:
+            nonlocal next_spec
+            index, chunk, context_before, context_after = chunk_specs[next_spec]
+            future = executor.submit(
+                self._translate_chunk,
+                chunk,
+                context_before,
+                context_after,
             )
+            in_flight[future] = (index, chunk)
+            next_spec += 1
+
+        try:
+            while (
+                next_spec < len(chunk_specs)
+                and len(in_flight) < workers
+                and not errors_by_index
+            ):
+                submit_next()
+            while in_flight:
+                done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                for future in done:
+                    index, chunk = in_flight.pop(future)
+                    try:
+                        result = future.result()
+                    except BaseException as exc:  # noqa: BLE001 - re-raised below
+                        errors_by_index.setdefault(index, exc)
+                        continue
+                    translated = result.blocks
+                    if len(translated) != len(chunk):
+                        errors_by_index.setdefault(
+                            index,
+                            TranslationError(
+                                f"翻译结果块数量不一致（{self._chunk_label(chunk)}）"
+                            ),
+                        )
+                        continue
+                    source_texts = [block.text for block in chunk]
+                    audit = audit_blocks(source_texts, translated)
+                    if not audit.passed:
+                        errors_by_index.setdefault(
+                            index,
+                            TranslationError(
+                                f"{self._chunk_label(chunk)}：最终译文未通过校验"
+                                f"（{'; '.join(audit.flags)}）"
+                            ),
+                        )
+                        continue
+                    for block, text in zip(chunk, translated):
+                        block.translated = text
+                    self._log(
+                        f"翻译完成 {index}/{len(chunks)}：{self._chunk_label(chunk)}，"
+                        f"字符 {audit.source_chars}→{audit.translation_chars}"
+                        + ("（缓存）" if result.used_cache else "")
+                        + (
+                            f"，一致性定向修正 {result.consistency_repaired} 段"
+                            if result.consistency_repaired
+                            else ""
+                        )
+                    )
+                    rows_by_index[index] = self._chunk_report(
+                        index, chunk, audit, result
+                    )
+                    completed += 1
+                    self._progress(
+                        completed,
+                        len(chunks),
+                        f"{get_provider(self.provider).label} 翻译 "
+                        f"{completed} / {len(chunks)} 段"
+                        f"（{self._chunk_label(chunk)}）",
+                    )
+                if not errors_by_index:
+                    while (
+                        next_spec < len(chunk_specs)
+                        and len(in_flight) < workers
+                    ):
+                        submit_next()
+        finally:
+            executor.shutdown(wait=True, cancel_futures=True)
+        if errors_by_index:
+            first_index = min(errors_by_index)
+            for index in sorted(errors_by_index):
+                if index == first_index:
+                    continue
+                error = errors_by_index[index]
+                if isinstance(error, Exception) and not isinstance(
+                    error, PipelineCancelled
+                ):
+                    self._log(
+                        f"翻译分块 {index}/{len(chunks)} 失败："
+                        f"{type(error).__name__}: {error}"
+                    )
+            raise errors_by_index[first_index]
+        rows = [rows_by_index[index] for index in range(1, len(chunks) + 1)]
         return TranslationSummary(
             total_blocks=len(blocks),
             translated_blocks=len(blocks),
             chunks=len(chunks),
+            concurrency=workers,
             cache_hits=self._cache_hits,
             api_calls=int(getattr(self.client, "calls", 0)),
             rows=rows,

@@ -41,6 +41,8 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.translation.max_source_chars, 9000)
         self.assertEqual(config.translation.max_blocks, 200)
         self.assertEqual(config.translation.context_paragraphs, 100)
+        self.assertEqual(config.translation.concurrency, 64)
+        self.assertEqual(config.paragraph_merge.concurrency, 64)
         self.assertFalse(config.ocr.strict_gate)
         for retired in RETIRED_OCR_FIELDS:
             self.assertNotIn(retired, config.to_dict()["ocr"])
@@ -99,7 +101,15 @@ class ConfigTests(unittest.TestCase):
                             "text_ratio_threshold": 0,
                             "min_reference_chars": 1,
                         },
-                        "translation": {"max_source_chars": 10, "max_blocks": 0},
+                        "translation": {
+                            "max_source_chars": 10,
+                            "max_blocks": 0,
+                            "concurrency": 0,
+                        },
+                        "paragraph_merge": {
+                            "batch_blocks": 0,
+                            "concurrency": 999,
+                        },
                     }
                 ),
                 encoding="utf-8",
@@ -115,6 +125,9 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(config.ocr.min_reference_chars, 20)
             self.assertEqual(config.translation.max_source_chars, 300)
             self.assertEqual(config.translation.max_blocks, 1)
+            self.assertEqual(config.translation.concurrency, 1)
+            self.assertEqual(config.paragraph_merge.batch_blocks, 1)
+            self.assertEqual(config.paragraph_merge.concurrency, 256)
 
     def test_type_error_has_field_reason_and_backup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

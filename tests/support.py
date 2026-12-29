@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import threading
 from pathlib import Path
 
 from PIL import Image, ImageDraw
@@ -170,6 +171,7 @@ class FakeTranslationClient:
     base_url = "https://api.deepseek.com"
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self.calls = 0
         self.usage: dict[str, int] = {
             "prompt_tokens": 0,
@@ -185,12 +187,13 @@ class FakeTranslationClient:
         user_prompt: str,
         history: list[dict[str, str]] | None = None,
     ) -> str:
-        self.calls += 1
-        self.history_calls.append(list(history or []))
+        with self._lock:
+            self.calls += 1
+            self.history_calls.append(list(history or []))
+            self.usage["prompt_tokens"] += 100
+            self.usage["completion_tokens"] += 100
+            self.usage["total_tokens"] += 200
         blocks = source_blocks_from_prompt(user_prompt)
-        self.usage["prompt_tokens"] += 100
-        self.usage["completion_tokens"] += 100
-        self.usage["total_tokens"] += 200
         return fake_translation_for_blocks(blocks)
 
     def close(self) -> None:

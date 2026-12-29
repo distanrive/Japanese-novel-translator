@@ -215,6 +215,7 @@ class FingerprintAndContextTests(unittest.TestCase):
         config = AppConfig()
         config.translation.max_blocks = 1
         config.translation.context_paragraphs = 2
+        config.translation.concurrency = 1
         texts = [
             f"第{i + 1}段：彼女は窓の外を見つめていた。"
             "雨はまだ降り続いている。遠くの街灯が水たまりに揺れていた。"
@@ -246,6 +247,7 @@ class FingerprintAndContextTests(unittest.TestCase):
         config = AppConfig()
         config.translation.max_blocks = 1
         config.translation.context_paragraphs = 1
+        config.translation.concurrency = 1
         with tempfile.TemporaryDirectory() as tmp:
             client = RecordingClient()
             with TranslationCache(Path(tmp) / "cache.sqlite3") as cache:
@@ -274,6 +276,7 @@ class FingerprintAndContextTests(unittest.TestCase):
         config = AppConfig()
         config.translation.max_blocks = 2
         config.translation.context_paragraphs = 1
+        config.translation.concurrency = 1
         texts = long_blocks(3) + [long_blocks(3)[0] + "もう一度。"]
         client = SplitTriggerClient()
         with tempfile.TemporaryDirectory() as tmp:

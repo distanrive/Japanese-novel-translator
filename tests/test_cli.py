@@ -247,6 +247,8 @@ class CliTests(unittest.TestCase):
                         "6000",
                         "--max-blocks",
                         "120",
+                        "--translation-concurrency",
+                        "32",
                         "--extract-glossary",
                         "--json",
                     ]
@@ -265,6 +267,7 @@ class CliTests(unittest.TestCase):
             self.assertEqual(config.translation.context_paragraphs, 3)
             self.assertEqual(config.translation.max_source_chars, 6000)
             self.assertEqual(config.translation.max_blocks, 120)
+            self.assertEqual(config.translation.concurrency, 32)
             self.assertTrue(config.translation.extract_glossary)
 
     def test_broken_config_has_readable_cli_error_and_backup(self) -> None:
@@ -496,6 +499,8 @@ class CliApiUtilityTests(unittest.TestCase):
                         "low",
                         "--merge-batch-blocks",
                         "15",
+                        "--merge-concurrency",
+                        "12",
                     ]
                 )
         self.assertEqual(code, 0, stdout.getvalue())
@@ -514,6 +519,7 @@ class CliApiUtilityTests(unittest.TestCase):
         self.assertEqual(config.paragraph_merge.reasoning_mode, "low")
         self.assertEqual(config.paragraph_merge.reasoning_budget_tokens, 0)
         self.assertEqual(config.paragraph_merge.batch_blocks, 15)
+        self.assertEqual(config.paragraph_merge.concurrency, 12)
         self.assertIn("段落合并：2 个文本块 → 1 个段落", stdout.getvalue())
 
         captured.clear()

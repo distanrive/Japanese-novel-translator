@@ -256,6 +256,9 @@ class ContextMarkerTests(unittest.TestCase):
         config = AppConfig()
         config.translation.max_blocks = 1
         config.translation.context_paragraphs = 3
+        # This test checks markers on the first request; a serial pool makes
+        # which chunk is first deterministic.
+        config.translation.concurrency = 1
         client = RecordingClient()
         with tempfile.TemporaryDirectory() as tmp:
             with TranslationCache(Path(tmp) / "cache.sqlite3") as cache:

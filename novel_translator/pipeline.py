@@ -143,20 +143,26 @@ class Reporter:
             pass
         self._log_callback = log_callback
         self._progress_callback = progress_callback
+        # Translation chunks and merge batches can call the shared client's
+        # logger from worker threads.  Serialize file writes and UI callbacks
+        # so one-line GUI events cannot interleave.
+        self._lock = threading.RLock()
 
     def log(self, message: str) -> None:
-        stamp = datetime.now().strftime("%H:%M:%S")
-        try:
-            with self.log_path.open("a", encoding="utf-8") as handle:
-                handle.write(f"[{stamp}] {message}\n")
-        except OSError:
-            pass
-        if self._log_callback:
-            self._log_callback(message)
+        with self._lock:
+            stamp = datetime.now().strftime("%H:%M:%S")
+            try:
+                with self.log_path.open("a", encoding="utf-8") as handle:
+                    handle.write(f"[{stamp}] {message}\n")
+            except OSError:
+                pass
+            if self._log_callback:
+                self._log_callback(message)
 
     def progress(self, phase: str, current: int, total: int, message: str) -> None:
-        if self._progress_callback:
-            self._progress_callback(phase, current, total, message)
+        with self._lock:
+            if self._progress_callback:
+                self._progress_callback(phase, current, total, message)
 
 
 def format_elapsed_duration(seconds: float) -> str:
@@ -1041,7 +1047,8 @@ def run_pipeline(
                 "translate",
                 0,
                 len(chunks_preview),
-                f"{api_label} 翻译：共 {len(chunks_preview)} 段",
+                f"{api_label} 翻译：共 {len(chunks_preview)} 段"
+                f"（并发 {config.translation.concurrency}）",
             )
             service = TranslationService(
                 client_obj,
@@ -1112,6 +1119,7 @@ def run_pipeline(
         reporter.log(
             f"翻译完成：{translation_summary.translated_blocks} 个段落，"
             f"{translation_summary.chunks} 个分块，"
+            f"并发 {translation_summary.concurrency}，"
             f"API 调用 {translation_summary.api_calls} 次，"
             f"应用译文缓存命中 {translation_summary.cache_hits} 个分块"
         )
@@ -1296,6 +1304,7 @@ def run_pipeline(
             ),
             "blocks": translation_summary.translated_blocks if translation_summary else 0,
             "chunks": translation_summary.chunks if translation_summary else 0,
+            "concurrency": translation_summary.concurrency if translation_summary else 0,
             "api_calls": translation_summary.api_calls if translation_summary else 0,
             "cache_hits": translation_summary.cache_hits if translation_summary else 0,
             "consistency_repaired": (

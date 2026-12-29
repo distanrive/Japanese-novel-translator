@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -400,6 +402,176 @@ class ServiceTests(unittest.TestCase):
                 ).translate(make_document([BLOCKS[0]]))
             self.assertEqual(client_three.calls, 0)
             self.assertEqual(summary_three.cache_hits, 1)
+
+
+class TranslationConcurrencyTests(unittest.TestCase):
+    def test_chunks_overlap_and_are_committed_in_original_order(self) -> None:
+        config = AppConfig()
+        config.translation.max_blocks = 1
+        config.translation.context_paragraphs = 0
+        config.translation.concurrency = 2
+
+        class BarrierClient(FakeTranslationClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self.barrier = threading.Barrier(2, timeout=5)
+                self.active = 0
+                self.max_active = 0
+                self._active_lock = threading.Lock()
+
+            def complete(self, system_prompt, user_prompt, history=None):
+                with self._active_lock:
+                    self.active += 1
+                    self.max_active = max(self.max_active, self.active)
+                try:
+                    self.barrier.wait()
+                    return super().complete(system_prompt, user_prompt, history)
+                finally:
+                    with self._active_lock:
+                        self.active -= 1
+
+        client = BarrierClient()
+        document = make_document(BLOCKS[:2])
+        with tempfile.TemporaryDirectory() as tmp:
+            with TranslationCache(Path(tmp) / "cache.sqlite3") as cache:
+                summary = TranslationService(client, config, cache).translate(
+                    document
+                )
+                rows = cache._connection.execute(
+                    "SELECT COUNT(*) FROM chunks"
+                ).fetchone()[0]
+        self.assertEqual(client.max_active, 2)
+        self.assertEqual(client.calls, 2)
+        self.assertEqual(summary.concurrency, 2)
+        self.assertEqual([row.index for row in summary.rows], [1, 2])
+        self.assertEqual(summary.rows[0].block_start, 1)
+        self.assertEqual(summary.rows[1].block_start, 2)
+        self.assertEqual(rows, 2)
+        self.assertTrue(
+            all(block.translated for block in document.text_blocks())
+        )
+
+    def test_report_order_is_independent_of_completion_order(self) -> None:
+        config = AppConfig()
+        config.translation.max_blocks = 1
+        config.translation.context_paragraphs = 0
+        config.translation.concurrency = 2
+
+        class ReorderingClient(FakeTranslationClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self.second_done = threading.Event()
+
+            def complete(self, system_prompt, user_prompt, history=None):
+                blocks = source_blocks_from_prompt(user_prompt)
+                if blocks[0] == BLOCKS[0]:
+                    if not self.second_done.wait(timeout=5):
+                        raise AssertionError("second chunk did not complete")
+                    return super().complete(system_prompt, user_prompt, history)
+                result = super().complete(system_prompt, user_prompt, history)
+                if blocks[0] == BLOCKS[1]:
+                    self.second_done.set()
+                return result
+
+        client = ReorderingClient()
+        document = make_document(BLOCKS[:2])
+        with tempfile.TemporaryDirectory() as tmp:
+            with TranslationCache(Path(tmp) / "cache.sqlite3") as cache:
+                summary = TranslationService(client, config, cache).translate(
+                    document
+                )
+        self.assertEqual([row.index for row in summary.rows], [1, 2])
+        self.assertEqual([row.block_start for row in summary.rows], [1, 2])
+        self.assertTrue(
+            all(block.translated for block in document.text_blocks())
+        )
+
+    def test_identical_chunks_share_one_fingerprint_request(self) -> None:
+        config = AppConfig()
+        config.translation.max_blocks = 1
+        config.translation.context_paragraphs = 0
+        config.translation.concurrency = 2
+
+        class SlowClient(FakeTranslationClient):
+            def complete(self, system_prompt, user_prompt, history=None):
+                # Without the per-fingerprint lock both workers would enter
+                # this call and pay for the same cache-miss request twice.
+                time.sleep(0.1)
+                return super().complete(system_prompt, user_prompt, history)
+
+        client = SlowClient()
+        document = make_document(["同じ文。", "同じ文。"])
+        with tempfile.TemporaryDirectory() as tmp:
+            with TranslationCache(Path(tmp) / "cache.sqlite3") as cache:
+                summary = TranslationService(client, config, cache).translate(
+                    document
+                )
+        self.assertEqual(client.calls, 1)
+        self.assertEqual(summary.cache_hits, 1)
+        self.assertTrue(
+            all(block.translated for block in document.text_blocks())
+        )
+
+    def test_identical_chunks_share_the_first_failure_without_retrying(self) -> None:
+        config = AppConfig()
+        config.translation.max_blocks = 1
+        config.translation.context_paragraphs = 0
+        config.translation.concurrency = 2
+
+        class FailingDuplicateClient(FakeTranslationClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self.attempts = 0
+                self._attempt_lock = threading.Lock()
+
+            def complete(self, system_prompt, user_prompt, history=None):
+                with self._attempt_lock:
+                    self.attempts += 1
+                time.sleep(0.1)
+                raise TranslationError("same fingerprint failure")
+
+        client = FailingDuplicateClient()
+        with tempfile.TemporaryDirectory() as tmp:
+            with TranslationCache(Path(tmp) / "cache.sqlite3") as cache:
+                with self.assertRaises(TranslationError) as context:
+                    TranslationService(client, config, cache).translate(
+                        make_document(["同じ文。", "同じ文。"])
+                    )
+        self.assertEqual(client.attempts, 1)
+        self.assertIn("same fingerprint failure", str(context.exception))
+
+    def test_multiple_failures_raise_lowest_chunk_index_deterministically(self) -> None:
+        config = AppConfig()
+        config.translation.max_blocks = 1
+        config.translation.context_paragraphs = 0
+        config.translation.concurrency = 2
+
+        class TwoFailures(FakeTranslationClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self.second_failed = threading.Event()
+
+            def complete(self, system_prompt, user_prompt, history=None):
+                blocks = source_blocks_from_prompt(user_prompt)
+                if blocks[0] == BLOCKS[0]:
+                    if not self.second_failed.wait(timeout=5):
+                        raise AssertionError("second chunk did not fail")
+                    raise TranslationError("chunk-one failure")
+                self.second_failed.set()
+                raise TranslationError("chunk-two failure")
+
+        logs: list[str] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            with TranslationCache(Path(tmp) / "cache.sqlite3") as cache:
+                with self.assertRaises(TranslationError) as context:
+                    TranslationService(
+                        TwoFailures(),
+                        config,
+                        cache,
+                        on_log=logs.append,
+                    ).translate(make_document(BLOCKS))
+        self.assertEqual(str(context.exception), "chunk-one failure")
+        self.assertTrue(any("chunk-two failure" in line for line in logs))
 
 
 if __name__ == "__main__":

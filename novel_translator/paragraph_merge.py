@@ -18,6 +18,7 @@ import hashlib
 import json
 import threading
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -358,6 +359,7 @@ class ParagraphMergeCache:
 
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
+        self._lock = threading.RLock()
         raw = read_json(self.path, default={})
         self.entries: dict[str, Any] = {}
         if isinstance(raw, dict) and raw.get("schema_version") == PARAGRAPH_MERGE_SCHEMA_VERSION:
@@ -367,33 +369,36 @@ class ParagraphMergeCache:
         self.dirty = False
 
     def get(self, fingerprint: str, block_ids: list[int]) -> list[list[int]] | None:
-        entry = self.entries.get(fingerprint)
-        if not isinstance(entry, dict) or entry.get("block_ids") != block_ids:
-            return None
-        groups = entry.get("groups")
-        if not isinstance(groups, list):
-            return None
-        parsed = _validate_batch_groups(groups, block_ids)
-        return parsed
+        with self._lock:
+            entry = self.entries.get(fingerprint)
+            if not isinstance(entry, dict) or entry.get("block_ids") != block_ids:
+                return None
+            groups = entry.get("groups")
+            if not isinstance(groups, list):
+                return None
+            parsed = _validate_batch_groups(groups, block_ids)
+            return parsed
 
     def put(self, fingerprint: str, block_ids: list[int], groups: list[list[int]]) -> None:
-        self.entries[fingerprint] = {
-            "block_ids": list(block_ids),
-            "groups": [list(group) for group in groups],
-        }
-        self.dirty = True
+        with self._lock:
+            self.entries[fingerprint] = {
+                "block_ids": list(block_ids),
+                "groups": [list(group) for group in groups],
+            }
+            self.dirty = True
 
     def save(self) -> None:
-        if not self.dirty:
-            return
-        atomic_write_json(
-            self.path,
-            {
-                "schema_version": PARAGRAPH_MERGE_SCHEMA_VERSION,
-                "entries": self.entries,
-            },
-        )
-        self.dirty = False
+        with self._lock:
+            if not self.dirty:
+                return
+            atomic_write_json(
+                self.path,
+                {
+                    "schema_version": PARAGRAPH_MERGE_SCHEMA_VERSION,
+                    "entries": self.entries,
+                },
+            )
+            self.dirty = False
 
 
 def _validate_batch_groups(groups: Any, block_ids: list[int]) -> list[list[int]] | None:
@@ -481,6 +486,7 @@ class ParagraphMergeSummary:
     source_blocks: int = 0
     paragraphs: int = 0
     batches: int = 0
+    concurrency: int = 0
     cache_hits: int = 0
     api_calls: int = 0
     failed_batches: int = 0
@@ -509,6 +515,7 @@ class ParagraphMergeSummary:
             "paragraphs": self.paragraphs,
             "merged_blocks": self.merged_blocks,
             "batches": self.batches,
+            "concurrency": self.concurrency,
             "cache_hits": self.cache_hits,
             "api_calls": self.api_calls,
             "failed_batches": self.failed_batches,
@@ -533,6 +540,7 @@ class ParagraphMergeSummary:
             source_blocks=int(payload.get("source_blocks", 0) or 0),
             paragraphs=int(payload.get("paragraphs", 0) or 0),
             batches=int(payload.get("batches", 0) or 0),
+            concurrency=int(payload.get("concurrency", 0) or 0),
             cache_hits=int(payload.get("cache_hits", 0) or 0),
             api_calls=int(payload.get("api_calls", 0) or 0),
             failed_batches=int(payload.get("failed_batches", 0) or 0),
@@ -653,14 +661,27 @@ def merge_paragraphs(
         if isinstance(value, int)
     }
     collected_groups: list[list[int]] = []
-    warnings: list[str] = []
-    failed_batches = 0
-    consecutive_failures = 0
+    successful_groups: dict[int, list[list[int]]] = {}
+    failures_by_index: dict[int, tuple[list[int], Exception]] = {}
+    warning_by_index: dict[int, str] = {}
+    unsent_count = 0
+    stop_reason = ""
+    stop_error: Exception | None = None
+    stop_scheduling = False
+    cancellation: PipelineCancelled | None = None
     overlap_joins = 0
+    outcomes: dict[int, str] = {}
+    next_outcome = 0
+    failure_run = 0
+    buffered_failures = 0
 
     _log = on_log or (lambda _message: None)
     _progress = on_progress or (lambda _current, _total, _message: None)
     total_batches = len(batches)
+    workers = min(
+        max(1, int(config.paragraph_merge.concurrency)),
+        max(1, total_batches),
+    )
     boundary_count = sum(
         1
         for previous, following in zip(batches, batches[1:])
@@ -670,110 +691,211 @@ def merge_paragraphs(
         "段落合并："
         f"{settings.source}，{settings.provider}/{settings.protocol} / {settings.model}，"
         f"思考模式 {settings.reasoning_mode}，输出上限 {settings.max_output_tokens} tokens，"
-        f"共 {total_batches} 批"
+        f"共 {total_batches} 批，并发 {workers}"
         + (f"（{boundary_count} 个批间锚点重叠）" if boundary_count else "")
     )
+
+    def run_batch(
+        block_ids: list[int],
+    ) -> tuple[list[list[int]], bool, float]:
+        batch_started = time.monotonic()
+        groups, cache_hit = _group_batch(
+            client, block_ids, translations, settings, cache
+        )
+        return groups, cache_hit, time.monotonic() - batch_started
+
+    def evaluate_prefix() -> None:
+        """Advance the serial failure rule in original batch order.
+
+        A truncation is batch-specific (no increment and no reset), exactly as
+        in the historical serial loop.  Only a contiguous prefix can advance;
+        out-of-order completions wait for the missing earlier batch.
+        """
+
+        nonlocal next_outcome, failure_run, buffered_failures
+        nonlocal stop_scheduling, stop_reason, stop_error
+        if stop_scheduling:
+            return
+        while next_outcome in outcomes:
+            kind = outcomes[next_outcome]
+            if kind == "success":
+                failure_run = 0
+            elif kind == "failure":
+                buffered_failures -= 1
+                failure_run += 1
+                if failure_run >= MAX_CONSECUTIVE_MERGE_FAILURES:
+                    stop_reason = f"连续 {failure_run} 批失败"
+                    stop_error = failures_by_index[next_outcome][1]
+                    stop_scheduling = True
+                    return
+            # "truncated" neither increments nor resets failure_run.
+            next_outcome += 1
+
+    def record_outcome(index: int, kind: str) -> None:
+        nonlocal buffered_failures
+        if kind == "failure":
+            buffered_failures += 1
+        outcomes[index] = kind
+        evaluate_prefix()
+
+    def failure_gate_active() -> bool:
+        # Do not outrun an unresolved failure streak: until the ordered
+        # outcome prefix catches up, dispatch at most the immediate next batch
+        # needed to decide whether the streak continues.  The success-only
+        # path keeps the full concurrency window.
+        return failure_run > 0 or buffered_failures > 0
+
+    next_index = 0
+    completed = 0
+    in_flight: dict[Any, int] = {}
+
+    def submit_next(executor: ThreadPoolExecutor) -> None:
+        nonlocal next_index, cancellation, stop_scheduling
+        if stop_event is not None and stop_event.is_set():
+            cancellation = cancellation or PipelineCancelled("任务已停止")
+            stop_scheduling = True
+            return
+        index = next_index
+        block_ids = batches[index]
+        _log(
+            f"段落合并 {index + 1}/{total_batches} 批开始："
+            f"block {block_ids[0]}–{block_ids[-1]}（{len(block_ids)} 块）"
+        )
+        future = executor.submit(run_batch, block_ids)
+        in_flight[future] = index
+        next_index += 1
+
+    def fill_window(executor: ThreadPoolExecutor) -> None:
+        while (
+            not stop_scheduling
+            and len(in_flight) < workers
+            and next_index < total_batches
+        ):
+            if failure_gate_active():
+                if next_index != next_outcome:
+                    break
+                submit_next(executor)
+                break
+            submit_next(executor)
+
     try:
-        for index, block_ids in enumerate(batches, start=1):
-            if stop_event is not None and stop_event.is_set():
-                raise PipelineCancelled("任务已停止")
-            cache_hit = False
-            batch_started = time.monotonic()
-            _log(
-                f"段落合并 {index}/{total_batches} 批开始："
-                f"block {block_ids[0]}–{block_ids[-1]}（{len(block_ids)} 块）"
-            )
-            fatal_stop = False
-            fatal_remaining: list[list[int]] = []
-            try:
-                groups, cache_hit = _group_batch(
-                    client, block_ids, translations, settings, cache
-                )
-                if cache_hit:
-                    cache_hits += 1
-                else:
-                    # Persist after every successful batch.  The worker may be
-                    # killed while a later batch is in flight; completed work
-                    # must still be reusable on the next run.
+        executor = ThreadPoolExecutor(
+            max_workers=workers,
+            thread_name_prefix="jnt-merge",
+        )
+        try:
+            fill_window(executor)
+            while in_flight:
+                done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                for future in done:
+                    index = in_flight.pop(future)
+                    block_ids = batches[index]
                     try:
-                        cache.save()
-                    except OSError as exc:
-                        _log(f"提示：段落合并批次缓存写入失败（本次结果仍有效）：{exc}")
-                consecutive_failures = 0
-                batch_elapsed = time.monotonic() - batch_started
-                _log(
-                    f"段落合并 {index}/{total_batches} 批完成："
-                    + ("缓存命中" if cache_hit else f"用时 {batch_elapsed:.1f} 秒")
-                )
-            except PipelineCancelled:
-                raise
-            except Exception as exc:  # noqa: BLE001 - optional pass falls back visibly
-                failed_batches += 1
-                # Output-limit truncation is batch-specific (a long batch or
-                # long reasoning trace), not evidence that the API is down.
-                # Keep processing the remaining batches; only fall back this
-                # one.  Still never cache or accept a truncated grouping.
-                counts_toward_stop = not isinstance(exc, ResponseTruncated)
-                if counts_toward_stop:
-                    consecutive_failures += 1
-                warning = (
-                    f"段落合并第 {index}/{total_batches} 批失败（"
-                    f"block {block_ids[0]}–{block_ids[-1]}），已保留原段落：{exc}"
-                )
-                warnings.append(warning)
-                _log("提示：" + warning)
-                groups = [[block_id] for block_id in block_ids]
-                fatal_kind = (
-                    isinstance(exc, ApiError)
-                    and not exc.retryable
-                    and exc.kind in FATAL_MERGE_ERROR_KINDS
-                )
-                if (
-                    fatal_kind
-                    or (
-                        counts_toward_stop
-                        and consecutive_failures >= MAX_CONSECUTIVE_MERGE_FAILURES
-                    )
-                ):
-                    reason = (
-                        f"API {exc.kind} 错误，继续请求没有意义"
-                        if fatal_kind
-                        else f"连续 {consecutive_failures} 批失败"
-                    )
-                    fatal_stop = True
-                    fatal_remaining = batches[index:]
-                    if fatal_remaining:
-                        stop_warning = (
-                            f"段落合并提前停止（{reason}：{exc}）：其余 "
-                            f"{len(fatal_remaining)} 批保留原段落，未再请求 API"
+                        groups, cache_hit, batch_elapsed = future.result()
+                    except PipelineCancelled as exc:
+                        cancellation = cancellation or exc
+                        stop_scheduling = True
+                        continue
+                    except Exception as exc:  # noqa: BLE001 - optional pass falls back visibly
+                        # Output-limit truncation is batch-specific (a long
+                        # batch or long reasoning trace), not evidence that the
+                        # API is down.  It still falls back and is not cached.
+                        is_truncated = isinstance(exc, ResponseTruncated)
+                        warning = (
+                            f"段落合并第 {index + 1}/{total_batches} 批失败（"
+                            f"block {block_ids[0]}–{block_ids[-1]}），"
+                            f"已保留原段落：{exc}"
                         )
-                        warnings.append(stop_warning)
-                        _log("提示：" + stop_warning)
-            # Stitch this batch (successful or singleton fallback) through the
-            # one-block overlap anchor.  The next batch's decision about that
-            # anchor decides whether the two adjacent groups join.
+                        failures_by_index[index] = (block_ids, exc)
+                        warning_by_index[index] = warning
+                        _log("提示：" + warning)
+                        fatal_kind = (
+                            isinstance(exc, ApiError)
+                            and not exc.retryable
+                            and exc.kind in FATAL_MERGE_ERROR_KINDS
+                        )
+                        if fatal_kind:
+                            if not stop_scheduling:
+                                stop_reason = (
+                                    f"API {exc.kind} 错误，继续请求没有意义"
+                                )
+                                stop_error = exc
+                                stop_scheduling = True
+                        else:
+                            record_outcome(
+                                index,
+                                "truncated" if is_truncated else "failure",
+                            )
+                        completed += 1
+                        _progress(
+                            completed,
+                            total_batches,
+                            f"段落合并 {index + 1} / {total_batches} 批"
+                            "（失败，保留原段落）",
+                        )
+                        continue
+                    if cache_hit:
+                        cache_hits += 1
+                    else:
+                        # Persist after every successful batch.  In serial
+                        # mode this happens before the next request; with
+                        # concurrency, already in-flight work may finish
+                        # first, but no completed response is left unsaved.
+                        try:
+                            cache.save()
+                        except OSError as exc:
+                            _log(
+                                "提示：段落合并批次缓存写入失败"
+                                f"（本次结果仍有效）：{exc}"
+                            )
+                    successful_groups[index] = groups
+                    record_outcome(index, "success")
+                    _log(
+                        f"段落合并 {index + 1}/{total_batches} 批完成："
+                        + (
+                            "缓存命中"
+                            if cache_hit
+                            else f"用时 {batch_elapsed:.1f} 秒"
+                        )
+                    )
+                    completed += 1
+                    _progress(
+                        completed,
+                        total_batches,
+                        f"段落合并 {index + 1} / {total_batches} 批"
+                        + ("（缓存）" if cache_hit else ""),
+                    )
+                if not stop_scheduling:
+                    fill_window(executor)
+        finally:
+            executor.shutdown(wait=True, cancel_futures=True)
+        if cancellation is not None:
+            raise cancellation
+        unsent_count = max(0, total_batches - next_index)
+        if stop_reason and unsent_count:
+            detail = f"：{stop_error}" if stop_error is not None else ""
+            stop_warning = (
+                f"段落合并提前停止（{stop_reason}{detail}）：其余 "
+                f"{unsent_count} 批保留原段落，未再请求 API"
+            )
+            _log("提示：" + stop_warning)
+            _progress(
+                total_batches,
+                total_batches,
+                "段落合并提前停止，其余批次保留原段落",
+            )
+        for index in range(total_batches):
+            block_ids = batches[index]
+            groups = successful_groups.get(index)
+            if groups is None:
+                groups = [[block_id] for block_id in block_ids]
             if stitch_batch_groups(collected_groups, block_ids, groups):
                 overlap_joins += 1
-            if fatal_stop:
-                failed_batches += len(fatal_remaining)
-                for remaining_ids in fatal_remaining:
-                    stitch_batch_groups(
-                        collected_groups,
-                        remaining_ids,
-                        [[block_id] for block_id in remaining_ids],
-                    )
-                _progress(
-                    total_batches,
-                    total_batches,
-                    "段落合并提前停止，其余批次保留原段落",
-                )
-                break
-            _progress(
-                index,
-                total_batches,
-                f"段落合并 {index} / {total_batches} 批"
-                + ("（缓存）" if cache_hit else ""),
-            )
+        warnings = [
+            warning_by_index[index] for index in sorted(warning_by_index)
+        ]
+        if stop_reason and unsent_count:
+            warnings.append(stop_warning)
         cache.save()
         # Headings and any other text not sent to the reflow model stay single.
         sent_ids = {block_id for batch in batches for block_id in batch}
@@ -795,9 +917,10 @@ def merge_paragraphs(
         paragraphs=len(normalized_groups),
     )
     summary.batches = total_batches
+    summary.concurrency = workers
     summary.cache_hits = cache_hits
     summary.api_calls = max(0, int(getattr(client, "calls", 0) or 0) - api_calls_before)
-    summary.failed_batches = failed_batches
+    summary.failed_batches = len(failures_by_index) + unsent_count
     summary.overlap_joins = overlap_joins
     summary.warnings = warnings
     summary.usage = _usage_delta(
@@ -817,7 +940,8 @@ def merge_paragraphs(
     atomic_write_json(Path(layout_path), layout_payload)
     _log(
         f"段落合并完成：{len(text_blocks)} 个文本块 → {len(normalized_groups)} 个段落，"
-        f"缓存命中 {cache_hits}/{total_batches} 批，失败回退 {failed_batches} 批，"
+        f"缓存命中 {cache_hits}/{total_batches} 批，"
+        f"失败回退 {summary.failed_batches} 批，"
         f"跨批锚点续接 {overlap_joins} 处"
     )
     return summary

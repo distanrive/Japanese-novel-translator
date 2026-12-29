@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from pathlib import Path
 
 from .utils import utc_now
@@ -13,7 +14,14 @@ class TranslationCache:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._connection = sqlite3.connect(str(self.path))
+        # Translation workers share one cache.  sqlite3 connections are bound
+        # to their creating thread by default; serialize access through the
+        # re-entrant lock so a single WAL connection remains safe while
+        # independent chunks are translated concurrently.
+        self._lock = threading.RLock()
+        self._connection = sqlite3.connect(
+            str(self.path), check_same_thread=False
+        )
         self._connection.execute("PRAGMA journal_mode=WAL")
         self._connection.execute(
             """
@@ -38,10 +46,11 @@ class TranslationCache:
     ) -> tuple[list[str], dict] | None:
         """Return cached blocks plus metadata, or None for a miss/corrupt row."""
 
-        row = self._connection.execute(
-            "SELECT blocks_json, metadata_json FROM chunks WHERE fingerprint = ?",
-            (fingerprint,),
-        ).fetchone()
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT blocks_json, metadata_json FROM chunks WHERE fingerprint = ?",
+                (fingerprint,),
+            ).fetchone()
         if not row:
             return None
         try:
@@ -67,28 +76,30 @@ class TranslationCache:
         prompt_version: str,
         metadata: dict | None = None,
     ) -> None:
-        self._connection.execute(
-            """
-            INSERT OR REPLACE INTO chunks
-                (fingerprint, model, prompt_version, blocks_json, metadata_json, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (
-                fingerprint,
-                model,
-                prompt_version,
-                json.dumps(blocks, ensure_ascii=False),
-                json.dumps(metadata or {}, ensure_ascii=False),
-                utc_now(),
-            ),
-        )
-        self._connection.commit()
+        with self._lock:
+            self._connection.execute(
+                """
+                INSERT OR REPLACE INTO chunks
+                    (fingerprint, model, prompt_version, blocks_json, metadata_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    fingerprint,
+                    model,
+                    prompt_version,
+                    json.dumps(blocks, ensure_ascii=False),
+                    json.dumps(metadata or {}, ensure_ascii=False),
+                    utc_now(),
+                ),
+            )
+            self._connection.commit()
 
     def close(self) -> None:
-        try:
-            self._connection.commit()
-        finally:
-            self._connection.close()
+        with self._lock:
+            try:
+                self._connection.commit()
+            finally:
+                self._connection.close()
 
     def __enter__(self) -> "TranslationCache":
         return self

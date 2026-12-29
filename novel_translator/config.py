@@ -61,6 +61,9 @@ DEFAULT_MAX_OUTPUT_TOKENS = 65536
 DEFAULT_MAX_SOURCE_CHARS = 9000
 DEFAULT_MAX_BLOCKS = 200
 DEFAULT_CONTEXT_PARAGRAPHS = 100
+DEFAULT_TRANSLATION_CONCURRENCY = 64
+DEFAULT_PARAGRAPH_MERGE_CONCURRENCY = 64
+MAX_CONCURRENCY = 256
 
 try:  # Optional convenience: a local .env may provide DEEPSEEK_API_KEY.
     from dotenv import load_dotenv
@@ -231,6 +234,10 @@ class FilenameHintsConfig:
 class TranslationConfig:
     max_source_chars: int = DEFAULT_MAX_SOURCE_CHARS
     max_blocks: int = DEFAULT_MAX_BLOCKS
+    # Number of independent translation chunks allowed to be in flight.  The
+    # default matches the DeepScribe-style bounded pool; the effective value
+    # is capped by the actual number of chunks.  1 keeps strict serial order.
+    concurrency: int = DEFAULT_TRANSLATION_CONCURRENCY
     glossary_path: str = ""
     # Number of whole source blocks taken from each side of the current
     # translation chunk.  Context is original text only, never a translation,
@@ -276,6 +283,10 @@ class ParagraphMergeConfig:
     reasoning_mode: str = "high"
     reasoning_budget_tokens: int = 0
     batch_blocks: int = 60
+    # Independent merge batches are safe to prepare concurrently.  The
+    # effective value is capped by the actual number of batches; stitching
+    # still happens in original batch order.  1 is the historical serial path.
+    concurrency: int = DEFAULT_PARAGRAPH_MERGE_CONCURRENCY
 
 
 @dataclass
@@ -380,6 +391,9 @@ class AppConfig:
         translation = self.translation
         translation.max_source_chars = min(20000, max(300, int(translation.max_source_chars)))
         translation.max_blocks = min(500, max(1, int(translation.max_blocks)))
+        translation.concurrency = min(
+            MAX_CONCURRENCY, max(1, int(translation.concurrency))
+        )
         translation.glossary_path = str(translation.glossary_path or "").strip()
         translation.context_paragraphs = min(
             500, max(0, int(translation.context_paragraphs))
@@ -415,6 +429,9 @@ class AppConfig:
         paragraph_merge.reasoning_budget_tokens = 0
         paragraph_merge.batch_blocks = min(
             200, max(1, int(paragraph_merge.batch_blocks))
+        )
+        paragraph_merge.concurrency = min(
+            MAX_CONCURRENCY, max(1, int(paragraph_merge.concurrency))
         )
 
         self.runtime.last_input_dir = str(self.runtime.last_input_dir or "")

@@ -231,6 +231,8 @@ class GodotBackendProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(config_data["config"]["translation"]["context_paragraphs"], 100)
         self.assertEqual(config_data["config"]["translation"]["max_source_chars"], 9000)
         self.assertEqual(config_data["config"]["translation"]["max_blocks"], 200)
+        self.assertEqual(config_data["config"]["translation"]["concurrency"], 64)
+        self.assertEqual(config_data["config"]["paragraph_merge"]["concurrency"], 64)
         self.assertEqual(config_data["config"]["api"]["max_output_tokens"], 65536)
         self.assertFalse(config_data["config"]["translation"]["extract_glossary"])
         self.assertTrue(config_data["config"]["glossary_generation"]["enabled"])
@@ -367,6 +369,7 @@ class GodotBackendProtocolTests(unittest.IsolatedAsyncioTestCase):
                         "reasoning_budget_tokens": 2048,
                     },
                     "glossary_generation": {"enabled": False},
+                    "translation": {"concurrency": 32},
                     "ocr": {
                         "ndlocr48_device": "cpu",
                         "retry_timeout_seconds": 45,
@@ -381,6 +384,7 @@ class GodotBackendProtocolTests(unittest.IsolatedAsyncioTestCase):
                         "reasoning_mode": "low",
                         "reasoning_budget_tokens": 1024,
                         "batch_blocks": 20,
+                        "concurrency": 12,
                     },
                 }
             },
@@ -395,6 +399,7 @@ class GodotBackendProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(config_data["config"]["api"]["reasoning_mode"], "high")
         self.assertEqual(config_data["config"]["api"]["reasoning_budget_tokens"], 0)
         self.assertFalse(config_data["config"]["glossary_generation"]["enabled"])
+        self.assertEqual(config_data["config"]["translation"]["concurrency"], 32)
         self.assertEqual(config_data["config"]["ocr"]["ndlocr48_device"], "cpu")
         self.assertNotIn("retry_timeout_seconds", config_data["config"]["ocr"])
         merge_payload = config_data["config"]["paragraph_merge"]
@@ -407,6 +412,7 @@ class GodotBackendProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(merge_payload["reasoning_mode"], "low")
         self.assertEqual(merge_payload["reasoning_budget_tokens"], 0)
         self.assertEqual(merge_payload["batch_blocks"], 20)
+        self.assertEqual(merge_payload["concurrency"], 12)
         self.assertNotIn("api_key", merge_payload)
 
         # The non-DeepSeek second model is cleared by normalization; with no

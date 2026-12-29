@@ -68,6 +68,7 @@ var _hint_reset_button: Button
 
 var _max_source_spin: SpinBox
 var _max_blocks_spin: SpinBox
+var _translation_concurrency_spin: SpinBox
 var _glossary_edit: LineEdit
 var _series_glossary_edit: LineEdit
 var _prompt_edit: LineEdit
@@ -88,6 +89,7 @@ var _merge_key_save_button: Button
 var _merge_reasoning_combo: OptionButton
 var _merge_budget_spin: SpinBox
 var _merge_batch_spin: SpinBox
+var _merge_concurrency_spin: SpinBox
 var _merge_hint: Label
 
 var _restore_button: Button
@@ -479,12 +481,17 @@ func _build_translation_group() -> TitledGroup:
 
 	_max_source_spin = _spin(300, 20000, 100)
 	_max_blocks_spin = _spin(1, 500, 1)
+	_translation_concurrency_spin = _spin(1, 256, 1)
 	_context_paragraphs_spin = _spin(0, 500, 5)
 	box.add_child(_metric_grid([
 		_grid_field("单块最大字符", _max_source_spin,
 				"每次翻译请求包含的日文源文本最大字符数。"),
 		_grid_field("单块最大段落", _max_blocks_spin,
 				"每次翻译请求包含的最大文本块数量。"),
+		_grid_field("翻译并发数", _translation_concurrency_spin,
+				"同时进行的主翻译分块请求数（1–256，默认 64）。1=串行；"
+				+ "实际并发不超过分块总数。不改变提示词、上下文或思考档位；"
+				+ "若出现 429 或请求明显变慢，应调低。"),
 		_grid_field("上下文段落数", _context_paragraphs_spin,
 				"从当前分块之前和之后各取最近 N 个完整原文段落作为只读上下文；"
 				+ "只给原文，不按字符截断，不翻译也不输出。0=关闭；默认 100。"),
@@ -591,9 +598,14 @@ func _build_paragraph_merge_group() -> TitledGroup:
 
 	_merge_budget_spin = _spin(0, 0, 1)
 	_merge_batch_spin = _spin(1, 200, 1)
+	_merge_concurrency_spin = _spin(1, 256, 1)
 	box.add_child(_metric_grid([
 		_grid_field("每批最多段落", _merge_batch_spin,
 				"每次请求送去分组的最大文本块数；段落组不会跨批、标题或插图。"),
+		_grid_field("合并并发数", _merge_concurrency_spin,
+				"同时进行的段落合并批次数（1–256，默认 64）。1=串行；"
+				+ "实际并发不超过批次总数；结果仍按原批次顺序拼接，失败批仍回退保留原段落。"
+				+ "若出现 429 或请求明显变慢，应调低。"),
 	]))
 
 	_merge_hint = _note_label(
@@ -1037,6 +1049,7 @@ func _update_merge_controls() -> void:
 	_merge_enabled_check.disabled = not writable
 	_merge_source_combo.disabled = not writable
 	_merge_batch_spin.editable = writable
+	_merge_concurrency_spin.editable = writable
 	_merge_provider_combo.disabled = not writable or not secondary
 	_merge_protocol_combo.disabled = not writable or not secondary
 	_merge_base_url_edit.editable = writable and secondary
@@ -1234,6 +1247,7 @@ func _form_state() -> Dictionary:
 		"filename_hints.blank": _hint_form_value(_hint_blank_edit),
 		"translation.max_source_chars": int(_max_source_spin.value),
 		"translation.max_blocks": int(_max_blocks_spin.value),
+		"translation.concurrency": int(_translation_concurrency_spin.value),
 		"translation.glossary_path": _glossary_edit.text.strip_edges(),
 		"translation.series_glossary_path": _series_glossary_edit.text.strip_edges(),
 		"translation.prompt_path": _prompt_edit.text.strip_edges(),
@@ -1250,6 +1264,7 @@ func _form_state() -> Dictionary:
 		"paragraph_merge.reasoning_mode": _combo_metadata(_merge_reasoning_combo),
 		"paragraph_merge.reasoning_budget_tokens": int(_merge_budget_spin.value),
 		"paragraph_merge.batch_blocks": int(_merge_batch_spin.value),
+		"paragraph_merge.concurrency": int(_merge_concurrency_spin.value),
 		"runtime.log_keep": int(_log_keep_spin.value),
 	}
 
@@ -1310,6 +1325,7 @@ func _apply_config(msg: Dictionary) -> void:
 
 	_max_source_spin.value = float(translation.get("max_source_chars", 9000))
 	_max_blocks_spin.value = float(translation.get("max_blocks", 200))
+	_translation_concurrency_spin.value = float(translation.get("concurrency", 64))
 	_glossary_edit.text = str(translation.get("glossary_path", ""))
 	_series_glossary_edit.text = str(translation.get("series_glossary_path", ""))
 	_prompt_edit.text = str(translation.get("prompt_path", ""))
@@ -1346,6 +1362,7 @@ func _apply_config(msg: Dictionary) -> void:
 		_select_combo_metadata(_merge_reasoning_combo, "high")
 	_merge_budget_spin.value = float(merge.get("reasoning_budget_tokens", 0))
 	_merge_batch_spin.value = float(merge.get("batch_blocks", 60))
+	_merge_concurrency_spin.value = float(merge.get("concurrency", 64))
 
 	_apply_key_state(msg)
 	_loaded_state = _form_state()
@@ -1779,6 +1796,7 @@ func _on_save() -> void:
 		"translation": {
 			"max_source_chars": int(_max_source_spin.value),
 			"max_blocks": int(_max_blocks_spin.value),
+			"concurrency": int(_translation_concurrency_spin.value),
 			"glossary_path": _glossary_edit.text.strip_edges(),
 			"series_glossary_path": _series_glossary_edit.text.strip_edges(),
 			"prompt_path": _prompt_edit.text.strip_edges(),
@@ -1799,6 +1817,7 @@ func _on_save() -> void:
 			"reasoning_mode": _combo_metadata(_merge_reasoning_combo),
 			"reasoning_budget_tokens": int(_merge_budget_spin.value),
 			"batch_blocks": int(_merge_batch_spin.value),
+			"concurrency": int(_merge_concurrency_spin.value),
 		},
 		"runtime": {"log_keep": int(_log_keep_spin.value)},
 	}}

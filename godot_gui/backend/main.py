@@ -322,6 +322,7 @@ _CONFIG_SCHEMA: dict[str, tuple[str, str, type]] = {
     "filename_hints.blank": ("filename_hints", "blank", list),
     "translation.max_source_chars": ("translation", "max_source_chars", int),
     "translation.max_blocks": ("translation", "max_blocks", int),
+    "translation.concurrency": ("translation", "concurrency", int),
     "translation.glossary_path": ("translation", "glossary_path", str),
     "translation.context_paragraphs": ("translation", "context_paragraphs", int),
     "translation.series_glossary_path": ("translation", "series_glossary_path", str),
@@ -342,6 +343,7 @@ _CONFIG_SCHEMA: dict[str, tuple[str, str, type]] = {
         int,
     ),
     "paragraph_merge.batch_blocks": ("paragraph_merge", "batch_blocks", int),
+    "paragraph_merge.concurrency": ("paragraph_merge", "concurrency", int),
     "runtime.log_keep": ("runtime", "log_keep", int),
 }
 

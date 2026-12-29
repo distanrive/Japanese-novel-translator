@@ -316,6 +316,7 @@ def write_translation_reports(
         f"- 段落总数：{summary.total_blocks}",
         f"- 已翻译段落：{summary.translated_blocks}",
         f"- 翻译分块数：{summary.chunks}",
+        f"- 翻译并发数：{summary.concurrency or 1}",
         f"- 应用译文缓存命中分块（复用已有 SQLite 译文、未发起请求）：{summary.cache_hits}",
         f"- 一致性定向修正段落：{summary.consistency_repaired}",
         f"- 一致性待复核项：{len(summary.consistency_unresolved)}",

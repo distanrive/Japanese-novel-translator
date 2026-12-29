@@ -13,7 +13,7 @@
   → 简体中文 Markdown（含封面、插图）
 ```
 
-本项目是面向整本书的**串行流水线**重构版，保留并改进了竖排日文 OCR、解析与质量设计（唯一产品后端是 NDLOCR-Lite 检测 + 48px 行识别；旧 NDLOCR-Lite 自带 24px 识别与 PaddleOCR 后端已在 2.0.0 移除），不包含分章、并行、Word/EPUB 流程。桌面界面采用 **Godot 4.7 前端 + Python WebSocket 后端**，基于作者自己的 Godot4GUI 与 DeepScribe 项目。当前版本为 **2.1.0**。
+本项目以整本书为处理单位，保留并改进了竖排日文 OCR、解析与质量设计（唯一产品后端是 NDLOCR-Lite 检测 + 48px 行识别；旧 NDLOCR-Lite 自带 24px 识别与 PaddleOCR 后端已在 2.0.0 移除）。OCR、自动术语表、翻译和段落合并阶段之间仍按书串行；单本内部主翻译按分块、段落合并按批次有界并发（默认各 64，可设为 1 串行或调低）。不包含分章、跨书并发调度、Word/EPUB 流程。桌面界面采用 **Godot 4.7 前端 + Python WebSocket 后端**，基于作者自己的 Godot4GUI 与 DeepScribe 项目。当前版本为 **2.2.0**。
 
 ## 版权与使用责任声明
 
@@ -35,6 +35,7 @@
 - **DeepSeek 标准思考设置**：主翻译与自动术语表共用的 `api.reasoning_mode` 只支持 `off` / `low` / `high` / `max`（默认 `max`）。开启思考时发送 `thinking: {"type": "enabled"}` 与 `reasoning_effort: low|high|max`，并省略温度；`off` 发送 `thinking: {"type": "disabled"}`。旧 `auto` 等通用档位在迁移时映射到 `off/low/high`；`reasoning_budget_tokens` 恒为 0（DeepSeek 文档没有预算参数，仅保留旧报告字段）。
 - **解析后、翻译前自动生成术语表**：`glossary_generation.enabled` 默认开启。解析完成（`work/document.json` 生成）之后、翻译开始之前，先用本地解析的日文正文挑选候选，再通过 DeepSeek 独立的 Search API（`need_content=true`）检索并读取**仅限 `ja.wikipedia.org` 与 `zh.wikipedia.org`** 的页面正文与摘要；其它网站的结果由程序丢弃。终稿生成后再做一次高风险条目终审（只改指定类别、程序保护人名/地名/作品名等），输出 `work/generated_glossary.json` 与证据审阅报告。手工配置的本书/系列术语表始终优先。
 - **可选的模型段落合并（仅分组，不改写译文）**：默认关闭。开启后由主翻译同一 API 与模型或显式选择的第二模型决定相邻短段的自然段分组。合并调用有独立的思考档位（**默认 `high`**，不会继承主翻译的思考档位），输出上限沿用 `api.max_output_tokens`（默认 65536；思考 token 计入上限）；单批输出被截断只回退该批原段落、继续请求其余批次。逐批写日志、每批成功即落盘缓存；相邻批次重叠一个锚点块。模型只返回 JSON 分组，程序严格校验全覆盖和顺序、禁止跨标题/插图，另存布局；失败回退原段落并显式警告。
+- **书内并发执行**：主翻译分块和段落合并批次分别支持有界并发（`translation.concurrency` / `paragraph_merge.concurrency`，默认各 64，可设 1–256）。翻译并发不改变提示词、上下文、术语表或思考档位；最终文档块顺序、报告行顺序保持原分块顺序。合并并发仍按原批次顺序拼接锚点分组，失败批仍回退保留原段落；实际并发受分块/批次总数限制。账号级并发额度不等于单请求恒定速率，若出现 429、请求排队或明显变慢可调低并发。
 - **通用翻译提示词**：不写死特定作品、卷数或角色名。提示词要求逐块输出并保留 `[BLK:n]`、自然中文化、术语一致，并说明 OCR 错误与引号处理；包含“无可靠依据不得使用他/她”的窄代词规则、对话归属/引号规则以及按上下文理解惯用语/多义词的要求。提示词全文在 [`novel_translator/prompts/ja_zh.json`](novel_translator/prompts/ja_zh.json)（加载/校验在 [`prompting.py`](novel_translator/prompting.py)）；可用自定义提示词路径覆盖。
 - **翻译质量闭环**：默认按 9000 日文字符 / 200 段落块切分；只注入当前块命中的术语表，并把**前后各最多 100 个完整原文段落**（原文，不是译文，不按字符截断）作为只读语境。先做块标记、长度、假名、抄原文、重复、中文占比等确定性校验，再逐块检查术语源文残留、别名译名未落实、假名残留和异常英文；发现问题时只把问题块重新编号并定向重译，修复按块验收，无法消除则保留译文并报告待复核。缓存会记下已复核状态。
 - **可选人物资料/用语表**：可把人工核实的主要人物、性别依据、关系、称呼、自称/声线等写成 UTF-8 文本，通过 `translation.style_notes_path` / GUI“翻译说明/语气表” / `--style-notes` 注入；模板见 [`examples/character-notes.template.md`](examples/character-notes.template.md)。只手工维护，系统不会自动填写性别。
@@ -46,7 +47,7 @@
 - **控制通道安全**：Godot 每次拉起后端生成随机令牌，经受限运行时文件交接，后端认证后才接受命令；无/错令牌与未握手客户端不能读写配置或启动作业。
 - **断点续传**：OCR 结果按页缓存，输入图片哈希或 OCR 相关配置变化时才失效；译文按包含源文、术语、模型、提示词内容、温度等指纹缓存到 SQLite，中断后重新运行会复用已译块。
 - **导出 Markdown**：同时生成日文原文 Markdown 和中文 Markdown；封面和插图页按原页序插入对应图片，图片复制到独立 assets 目录，中文和日文 Markdown 共用。BMP/TIFF 插图会转成 PNG。
-- **产品边界**：不包含分章/章节切分及其 GUI，不包含并行处理及其 GUI，不生成 Word/EPUB。
+- **产品边界**：不包含分章/章节切分及其 GUI，不包含跨书并发调度、翻译与合并阶段重叠、Word/EPUB；单本内的翻译分块并发和合并批次并发见上。
 
 ## 环境要求与安装
 
@@ -133,6 +134,7 @@ python main.py --list-models --json
 --context-paragraphs N  当前分块前后各取最近 N 个完整原文段落作只读上下文（0=关闭，默认 100）
 --max-source-chars N    单个翻译分块的最大日文源文字符数（默认 9000）
 --max-blocks N          单个翻译分块的最大文本块数（默认 200）
+--translation-concurrency N  主翻译同时进行的请求数（1–256，默认 64；1=串行）
 --reasoning-mode MODE   主翻译 DeepSeek 思考设置（off/low/high/max；默认 max）
 --merge-paragraphs      启用可选模型段落合并（仅分组，不改写译文）
 --no-merge-paragraphs   本次关闭配置中的段落合并
@@ -140,6 +142,7 @@ python main.py --list-models --json
 --merge-model MODEL     第二模型名（deepseek-flash / deepseek-v4-pro；使用第二模型时必须显式给出）
 --merge-reasoning-mode MODE  段落合并独立思考档位（off/low/high/max；默认 high）
 --merge-batch-blocks N  段落合并每批最多文本块数（1–200，默认 60；后续批次含 1 个重叠锚点）
+--merge-concurrency N   段落合并同时进行的批次数（1–256，默认 64；1=串行）
 --config config.json    指定配置文件
 --debug                 异常时打印堆栈
 ```
@@ -195,13 +198,16 @@ python main.py -i examples\sample_book -o examples\output --export-only
   │
   ├─ 5. DeepSeek 翻译（仅 deepseek-flash / deepseek-v4-pro；OpenAI 兼容 Chat Completions）
   │     正文段落作为块；按字符数和块数切分；每块通过 [BLK:n] 标记对齐；校验失败自动重试/拆分；
-  │     逐块缓存到 work/translation_cache.sqlite3。
+  │     分块按配置有界并发（默认 64）；逐块缓存到 work/translation_cache.sqlite3。
   │
-  └─ 6. Markdown 导出
+  ├─ 6. 可选段落合并（仅分组，默认关闭）
+  │     合并批次按配置有界并发（默认 64）；完成后按原批次顺序拼接锚点分组、应用布局。
+  │
+  └─ 7. Markdown 导出
         输出 <书名>_zh.md、<书名>_jp.md、<书名>_assets/ 以及 work/reports/ 报告。
 ```
 
-**明确不包含**：分章/章节切分和对应 GUI、并行处理（包括 GUI 和并行解析/翻译）在本版本中不存在；所有正文都按一本书连续处理。NDLOCR-Lite 检测流程把识别为 folio 的页码排除，并过滤漏网的低置信孤立数字。
+**明确不包含**：分章/章节切分和对应 GUI、跨书并发调度、翻译与合并阶段重叠仍不存在；所有正文都按一本书连续处理。单本内的翻译分块与段落合并批次支持有界并发。NDLOCR-Lite 检测流程把识别为 folio 的页码排除，并过滤漏网的低置信孤立数字。
 
 ## 翻译提示词与校验
 
@@ -341,6 +347,7 @@ mybook_output/
   "translation": {
     "max_source_chars": 9000,
     "max_blocks": 200,
+    "concurrency": 64,
     "context_paragraphs": 100,
     "glossary_path": "",
     "series_glossary_path": "",
@@ -358,7 +365,8 @@ mybook_output/
     "model": "",
     "reasoning_mode": "high",
     "reasoning_budget_tokens": 0,
-    "batch_blocks": 60
+    "batch_blocks": 60,
+    "concurrency": 64
   },
   "runtime": {"log_keep": 20}
 }
@@ -368,6 +376,7 @@ mybook_output/
 - `api.provider` / `api.protocol` 恒为 `deepseek` / `openai_chat`；`api.model` 只接受 `deepseek-flash` / `deepseek-v4-pro`。`api.max_retry_wait_seconds`（0–3600）限制单次重试等待。
 - `api.reasoning_mode`（默认 `max`，可为 `off` / `low` / `high` / `max`）同时控制主翻译和自动术语表；`api.reasoning_budget_tokens` 恒为 0。
 - `glossary_generation.enabled` 默认 true，控制解析后、翻译前的自动术语表生成。
+- `translation.concurrency` / `paragraph_merge.concurrency` 分别控制书内翻译分块和合并批次的并发上限，默认 64，允许 1–256；1 为串行。实际并发不超过分块/批次总数。DeepSeek 账号并发限制为 `deepseek-flash` 2500 / `deepseek-v4-pro` 500（账号级、与 API Key 无关），但并发额度只是允许同时在途、不等于单请求速率恒定；若持续出现 429、排队或请求变慢应降低该值。
 - `paragraph_merge.enabled` 默认关闭；`api_source` 可为 `translation` 或 `secondary`；`reasoning_mode` 默认 `high`，可选 `off/low/high/max`；输出上限沿用 `api.max_output_tokens`。
 - `ocr` 只保留 `backend`（固定 `ndlocr48`）、`ndlocr48_python`、`ndlocr48_device` 以及质量/报告字段 `confidence_threshold` / `text_ratio_threshold` / `min_reference_chars` / `strip_ruby` / `ruby_width_ratio` / `strict_gate`。
 - 修改模型、基础地址、温度、提示词、源文或命中的术语表会让对应翻译缓存失效；报告会记录模型、协议、提示词哈希、上下文段数与思考设置。
@@ -423,6 +432,7 @@ mybook_output/
 - 默认 `paragraph_merge.enabled=false`。GUI 配置页“段落合并（可选）”可勾选启用；CLI 用 `--merge-paragraphs`（或 `--no-merge-paragraphs` 临时关闭）。
 - `api_source="translation"`：沿用主翻译的 DeepSeek 模型；`api_source="secondary"`：必须显式填写 `paragraph_merge.model`。合并调用的 `paragraph_merge.reasoning_mode` 独立于主翻译，默认 `high`，可显式选 `off/low/high/max`；输出上限沿用 `api.max_output_tokens`（默认 65536）。
 - 每批最多 `batch_blocks` 个编号（含批首锚点）。批次先按连续正文 run 切分，标题/插图是硬边界，因此 run 剩余块数不足时会形成较短批次；这是预期的分批结果。单批因输出上限被截断时只回退该批原段落并继续后续批次。
+- 合并批次按 `paragraph_merge.concurrency` 有界并发（默认 64）；批间无提示词依赖，结果按原批次顺序拼接锚点，失败批不缓存、回退保留原段落。并发不会改变合并提示词、思考档位或输出上限。
 - 只把非标题的连续正文块送模型，输入是已翻译文本和原始 `block_id`；每个标题和每个插图页都是硬边界。模型只能返回 `{"groups":[[编号,...], ...]}`，不能返回或改写译文。解析会严格校验 JSON、全覆盖、无重复/遗漏、顺序正确、组内连续；格式不对只重试一次，仍失败则该批回退为原始单块段落并记录日志/警告/报告。
 - 分组只在**中文 Markdown** 渲染时应用；日文原文和机器译文内容不变。
 - **跨批锚点重叠**：每个连续正文 run 之后每一批的开头是上一批的最后一块（锚点），再接新块，整批仍最多 `batch_blocks` 个编号；模型看到锚点与后续块同组时把两侧组续成更大段落。摘要/报告记录 `overlap_joins`。
@@ -503,7 +513,7 @@ python -m unittest discover -s tests -p "test_*.py" -v
 
 如果 Godot 4.7 不在默认路径，运行测试前可设置环境变量 `GODOT_CONSOLE_EXE`（优先）或 `GODOT_EXE` 指向可执行文件。
 
-当前有 342 个单元测试，全部不访问外部网络和真实 API（不加载真实 GPU/OCR 模型；无 OpenCV 的主环境会按设计跳过 1 项 48px 裁切测试）。覆盖配置与 DPAPI、图片扫描与清单缓存、OCR 读序/振假名/质量、文本清理与段落重建、提示词与确定性审计、自动术语表、DeepSeek 请求与重试、阶段复用与故障隔离、Godot UI 契约与无头冒烟、WebSocket 后端协议等。项目只做本地测试，不保留 GitHub Actions workflow。
+当前有 352 个单元测试，全部不访问外部网络和真实 API（不加载真实 GPU/OCR 模型；无 OpenCV 的主环境会按设计跳过 1 项 48px 裁切测试）。覆盖配置与 DPAPI、图片扫描与清单缓存、OCR 读序/振假名/质量、文本清理与段落重建、提示词与确定性审计、自动术语表、DeepSeek 请求与重试、翻译分块/合并批次并发与缓存线程安全、阶段复用与故障隔离、Godot UI 契约与无头冒烟、WebSocket 后端协议等。项目只做本地测试，不保留 GitHub Actions workflow。
 
 ## 已知限制
 
@@ -512,13 +522,14 @@ python -m unittest discover -s tests -p "test_*.py" -v
 - 文件名过滤词库默认规则中 `*cover*` / `*fmatter*` 按子串、不区分大小写匹配，普通单词也可能命中；可在配置页修改。
 - 段落重建基于 OCR 几何（缩进、短列、引号）和标点，不是版式分析模型；遇到非常规排版仍需查看 `work/ocr_text` 与报告。合成示例是简易竖排版面，真实轻小说的缩进/分栏通常更标准，但 OCR 漏标点、误缩进仍可能造成少量段落边界误差。
 - 几何振假名剥离只处理纯假名、局部尺寸更小、位于竖排正文右侧或横排正文上方、与正文行重叠且邻近的框；证据不足（孤立小框、同尺寸假名台词、带引号台词）时保守保留在正文。不做文本级假名自动删除。
-- 不提供分章/章节边界检测、并行识别/翻译、Word/EPUB 导出和完整术语表编辑器/审批 GUI；自动术语表生成是解析后、翻译前的串行阶段。
+- 不提供分章/章节边界检测、OCR 并发、跨书并发调度、翻译与合并阶段重叠、Word/EPUB 导出和完整术语表编辑器/审批 GUI；自动术语表生成是解析后、翻译前的串行阶段。
 - 页眉/页脚只在短标签于多页同一顶端/底端边缘重复出现时自动移除，页码只按明确数字模式移除；单页孤立标签或无法确认的页边文字会保守保留在正文中。
 - CLI 每次处理一个文件夹；GUI 可以一次加入多个文件夹，由后端严格串行排队，输出目录各自独立。
 - 只允许 DeepSeek 标准模型 `deepseek-flash` / `deepseek-v4-pro`；连接测试会实际发送一个很小的生成请求（可能产生极少量 token 费用），不写缓存、不启动作业。
-- 默认只使用单 DeepSeek Key（`api_keys_encrypted["deepseek"]` 或 `DEEPSEEK_API_KEY`）；没有实现每分钟请求节流或多 Key 轮换/冷却。主翻译与自动术语表默认 `reasoning_mode=max`，可选 `off/low/high/max`；思考 token 计入最大输出，可能增加成本/延迟。
+- 默认只使用单 DeepSeek Key（`api_keys_encrypted["deepseek"]` 或 `DEEPSEEK_API_KEY`）；没有实现每分钟请求节流或多 Key 轮换/冷却。主翻译与自动术语表默认 `reasoning_mode=max`，可选 `off/low/high/max`；思考 token 计入最大输出，可能增加成本/延迟。并发默认 64 只是应用侧同时在途上限；服务端可能排队或使单请求变慢，建议在 429/延迟异常时调低。
 - 自动术语表默认在每次进入翻译阶段时重新生成（上次的 `generated_glossary.json` 会被覆盖）；Search 按成功请求计费，生成的 token 也会计费；联网检索结果仅限日文/中文维基百科。
 - 段落合并是可选的“仅分组”后处理，不能修改/润色译文，也不会自动判断哪种模型最好；默认关闭，开启后要抽查中文 Markdown 段落判断。它是额外 API 调用，使用独立缓存；`--export-only` 只回放已有布局，设置或译文变化后必须先用普通/`--translate-only` 运行重新生成布局。
+- 合并并发下“连续普通失败”仍按原批次索引排序判断（截断不计数也不清零），发现失败链后会暂停继续派发；但已发出的请求不能撤回，且较早批次的失败返回前，后续成功批可能先补上空闲并发位，因此实际请求数可能多于严格串行早停。失败批仍逐批回退并告警，布局顺序不受影响。
 - Godot 桌面界面需要 Godot 4.7.x；启动时会对非 4.7 引擎给出警告。项目未提供把解释器、Godot 与模型全部打成一个离线安装包的发行版；新机器仍需安装依赖并运行一次 `ndlocr48` 安装/准备流程。
 - 后端只监听 `127.0.0.1:8765`，面向本地单用户；控制通道有每次运行令牌认证，但没有远程访问/账号体系。`--dev-no-auth` 仅供显式本地调试。
 - 校对稿功能（人工译文覆盖、校对稿导入、旧校对稿备份）已移除；`work/translation_units.jsonl` 只保存程序生成的机器译文快照供重导出，旧版含人工字段的文件会被拒绝而不是套用。
