@@ -309,7 +309,7 @@ _CONFIG_SCHEMA: dict[str, tuple[str, str, type]] = {
     "ocr.backend": ("ocr", "backend", str),
     "ocr.ndlocr48_python": ("ocr", "ndlocr48_python", str),
     "ocr.ndlocr48_device": ("ocr", "ndlocr48_device", str),
-    "ocr.concurrency": ("ocr", "concurrency", int),
+    "ocr.lanes": ("ocr", "lanes", int),
     "ocr.confidence_threshold": ("ocr", "confidence_threshold", float),
     "ocr.text_ratio_threshold": ("ocr", "text_ratio_threshold", float),
     "ocr.min_reference_chars": ("ocr", "min_reference_chars", int),

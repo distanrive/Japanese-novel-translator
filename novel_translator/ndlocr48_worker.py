@@ -5,6 +5,12 @@ and reading-order implementation still come from NDLOCR-Lite; only the line
 recognizer is replaced by the 48px AR model from the pinned upstream
 manga-image-translator checkout.  stdout is reserved for JSON-lines protocol
 messages.
+
+One worker loads exactly one detector and one 48px model.  Detection/layout
+runs in one thread and recognition in another so the parent may send two
+pages concurrently: page N can be recognized on the GPU while page N+1 is
+still being detected on the CPU.  Recognition itself remains serial and the
+model, CUDA context and allocator cache are shared by every request.
 """
 
 from __future__ import annotations
@@ -12,7 +18,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import queue
 import sys
+import threading
 import traceback
 from pathlib import Path
 
@@ -101,10 +109,15 @@ def main() -> int:
     protocol = os.fdopen(os.dup(1), "w", encoding="utf-8", buffering=1)
     os.dup2(2, 1)
     sys.stdout = sys.stderr
+    send_lock = threading.Lock()
 
     def send(payload: dict) -> None:
-        protocol.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        protocol.flush()
+        try:
+            with send_lock:
+                protocol.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                protocol.flush()
+        except (OSError, ValueError):
+            pass
 
     try:
         (
@@ -137,6 +150,110 @@ def main() -> int:
         send({"ready": False, "error": f"{type(exc).__name__}: {exc}"})
         return 1
 
+    request_queue: queue.Queue[dict | None] = queue.Queue()
+    recognition_queue: queue.Queue[dict | None] = queue.Queue(maxsize=2)
+    shutdown = threading.Event()
+
+    def detection_loop() -> None:
+        while not shutdown.is_set():
+            request = request_queue.get()
+            if request is None or shutdown.is_set():
+                break
+            request_id = request.get("id")
+            image_path = Path(str(request.get("path") or ""))
+            try:
+                with Image.open(image_path) as source:
+                    image = np.array(source.convert("RGB"))
+                result = ocr._run_ocr_on_image_array(
+                    detector,
+                    None,
+                    None,
+                    None,
+                    image_path.name,
+                    image,
+                    "",
+                    save_viz=False,
+                )
+                baseline_lines = result.get("json_lines") or []
+                points_list = [
+                    list(item.get("boundingBox") or []) for item in baseline_lines
+                ]
+                job = {
+                    "id": request_id,
+                    "image": image,
+                    "baseline": baseline_lines,
+                    "points": points_list,
+                    "width": int(result.get("img_width") or image.shape[1]),
+                    "height": int(result.get("img_height") or image.shape[0]),
+                }
+                while not shutdown.is_set():
+                    try:
+                        recognition_queue.put(job, timeout=0.25)
+                        break
+                    except queue.Full:
+                        continue
+            except BaseException as exc:  # noqa: BLE001 - page-local errors
+                traceback.print_exc(file=sys.stderr)
+                send(
+                    {
+                        "id": request_id,
+                        "ok": False,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+        # The recognition thread may be waiting; always publish a sentinel.
+        recognition_queue.put(None)
+
+    def recognition_loop() -> None:
+        while True:
+            job = recognition_queue.get()
+            if job is None:
+                break
+            if shutdown.is_set():
+                continue
+            request_id = job["id"]
+            try:
+                refined = ocr48_runtime.recognize_page_lines(
+                    recognizer,
+                    job["image"],
+                    job["points"],
+                    chunk_size=16,
+                    pad=2,
+                )
+                baseline_lines = job["baseline"]
+                for index, item in enumerate(baseline_lines):
+                    if index < len(refined):
+                        text = refined[index][0]
+                        if text:
+                            item["text"] = text
+                send(
+                    {
+                        "id": request_id,
+                        "ok": True,
+                        "width": job["width"],
+                        "height": job["height"],
+                        "lines": baseline_lines,
+                    }
+                )
+            except BaseException as exc:  # noqa: BLE001 - page-local errors
+                traceback.print_exc(file=sys.stderr)
+                send(
+                    {
+                        "id": request_id,
+                        "ok": False,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+
+    detection_thread = threading.Thread(
+        target=detection_loop, name="ndlocr48-detect", daemon=True
+    )
+    recognition_thread = threading.Thread(
+        target=recognition_loop, name="ndlocr48-recognize", daemon=True
+    )
+    detection_thread.start()
+    recognition_thread.start()
+
     for raw in sys.stdin:
         if not raw.strip():
             continue
@@ -148,49 +265,24 @@ def main() -> int:
                 break
             if command != "ocr":
                 raise ValueError(f"未知命令：{command!r}")
-            image_path = Path(str(request.get("path") or ""))
-            with Image.open(image_path) as source:
-                image = np.array(source.convert("RGB"))
-            result = ocr._run_ocr_on_image_array(
-                detector,
-                None,
-                None,
-                None,
-                image_path.name,
-                image,
-                "",
-                save_viz=False,
-            )
-            baseline_lines = result.get("json_lines") or []
-            points_list = [
-                list(item.get("boundingBox") or []) for item in baseline_lines
-            ]
-            refined = ocr48_runtime.recognize_page_lines(
-                recognizer, image, points_list, chunk_size=16, pad=2
-            )
-            for index, item in enumerate(baseline_lines):
-                if index < len(refined):
-                    text = refined[index][0]
-                    if text:
-                        item["text"] = text
-            send(
-                {
-                    "id": request.get("id"),
-                    "ok": True,
-                    "width": int(result.get("img_width") or image.shape[1]),
-                    "height": int(result.get("img_height") or image.shape[0]),
-                    "lines": baseline_lines,
-                }
-            )
-        except BaseException as exc:  # noqa: BLE001 - page-local errors
+            request_queue.put(request)
+        except BaseException as exc:  # noqa: BLE001 - page-local protocol errors
             traceback.print_exc(file=sys.stderr)
             send(
                 {
-                    "id": request.get("id"),
+                    "id": request.get("id") if isinstance(request, dict) else None,
                     "ok": False,
                     "error": f"{type(exc).__name__}: {exc}",
                 }
             )
+
+    # Normal completion has no pending requests.  On cancellation/error the
+    # engine closes this process; dropping queued pages avoids starting new
+    # GPU work after the owner has already given up.
+    shutdown.set()
+    request_queue.put(None)
+    detection_thread.join(timeout=10.0)
+    recognition_thread.join(timeout=10.0)
     return 0
 
 

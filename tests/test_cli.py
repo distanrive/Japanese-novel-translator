@@ -109,6 +109,7 @@ class CliTests(unittest.TestCase):
                 ["--device", "cpu"],
                 ["--ocr-backend", "paddle"],
                 ["--ndlocr-python", "old-python.exe"],
+                ["--ocr-concurrency", "2"],
                 ["--no-retry"],
                 ["--retry-timeout-seconds", "30"],
             ):
@@ -249,8 +250,8 @@ class CliTests(unittest.TestCase):
                         "120",
                         "--translation-concurrency",
                         "32",
-                        "--ocr-concurrency",
-                        "3",
+                        "--ocr-lanes",
+                        "2",
                         "--extract-glossary",
                         "--json",
                     ]
@@ -270,7 +271,7 @@ class CliTests(unittest.TestCase):
             self.assertEqual(config.translation.max_source_chars, 6000)
             self.assertEqual(config.translation.max_blocks, 120)
             self.assertEqual(config.translation.concurrency, 32)
-            self.assertEqual(config.ocr.concurrency, 3)
+            self.assertEqual(config.ocr.lanes, 2)
             self.assertTrue(config.translation.extract_glossary)
 
     def test_broken_config_has_readable_cli_error_and_backup(self) -> None:

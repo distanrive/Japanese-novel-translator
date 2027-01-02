@@ -159,7 +159,14 @@ def lines_from_ndlocr_json(payload: Any) -> list[OcrLine]:
 
 
 class NDLOCR48OcrEngine:
-    """Recognize pages through a persistent NDLOCR+48px worker subprocess."""
+    """Thread-safe engine for one persistent shared-model OCR worker.
+
+    The worker always loads exactly one detector and one 48px model.  Several
+    page lanes may call :meth:`recognize` concurrently; requests are correlated
+    by id and each caller waits on its own response queue.  Inside the worker,
+    detection/layout runs in one thread and 48px recognition in another, so lane
+    2 overlaps CPU detection of one page with GPU recognition of another.
+    """
 
     def __init__(
         self,
@@ -189,7 +196,12 @@ class NDLOCR48OcrEngine:
             )
         if not self.worker_path.is_file():
             raise NDLOCR48EngineError(f"缺少 {self.display_name} 桥接脚本：{self.worker_path}")
-        self._responses: queue.Queue[Any] = queue.Queue()
+        self._pending: dict[int, queue.Queue[Any]] = {}
+        self._pending_lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._closed_lock = threading.Lock()
+        self._reader_dead = False
+        self._ready_queue: queue.Queue[Any] = queue.Queue()
         self._stderr_tail: deque[str] = deque(maxlen=30)
         self._next_id = 0
         self._closed = False
@@ -246,7 +258,7 @@ class NDLOCR48OcrEngine:
     def _read_responses(self) -> None:
         process = self._proc
         if process.stdout is None:
-            self._responses.put(None)
+            self._fail_pending()
             return
         try:
             for raw in process.stdout:
@@ -257,10 +269,25 @@ class NDLOCR48OcrEngine:
                     message = json.loads(raw)
                 except ValueError:
                     message = {"ready": False, "error": f"worker 返回非法输出：{raw[:200]}"}
-                if isinstance(message, dict):
-                    self._responses.put(message)
+                if not isinstance(message, dict):
+                    continue
+                if "ready" in message:
+                    self._ready_queue.put(message)
+                    continue
+                with self._pending_lock:
+                    target = self._pending.get(message.get("id"))
+                if target is not None:
+                    target.put(message)
         finally:
-            self._responses.put(None)
+            self._fail_pending()
+            self._ready_queue.put(None)
+
+    def _fail_pending(self) -> None:
+        with self._pending_lock:
+            self._reader_dead = True
+            targets = list(self._pending.values())
+        for target in targets:
+            target.put(None)
 
     def _read_stderr(self) -> None:
         process = self._proc
@@ -279,18 +306,49 @@ class NDLOCR48OcrEngine:
             return ""
         return "；stderr：" + " | ".join(list(self._stderr_tail)[-3:])
 
-    def _wait_for(self, message_id: int | None, timeout: float) -> dict[str, Any]:
-        deadline = time.monotonic() + timeout
+    def _wait_ready(self) -> None:
+        deadline = time.monotonic() + self.ready_timeout_seconds
         while True:
             if self.stop_event is not None and self.stop_event.is_set():
                 raise PipelineCancelled("任务已停止")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise NDLOCR48WorkerError(
-                    f"{self.display_name} 响应超时（{timeout:.0f} 秒）"
+                    f"{self.display_name} 初始化超时（{self.ready_timeout_seconds:.0f} 秒）"
                 )
             try:
-                message = self._responses.get(timeout=min(0.25, remaining))
+                message = self._ready_queue.get(timeout=min(0.25, remaining))
+            except queue.Empty:
+                continue
+            if message is None:
+                code = self._proc.poll()
+                raise NDLOCR48WorkerError(
+                    f"{self.display_name} 工作进程已退出"
+                    + (f"（退出码 {code}）" if code is not None else "")
+                    + self._stderr_hint()
+                )
+            self.actual_device = str(message.get("device") or "")
+            if not message.get("ready"):
+                raise NDLOCR48EngineError(
+                    f"{self.display_name} 初始化失败："
+                    + str(message.get("error") or "未知错误")
+                    + self._stderr_hint()
+                    + f"。请确认已运行 {self.install_hint}，并检查模型下载缓存/网络。"
+                )
+            return
+
+    def _wait_for(self, target: queue.Queue[Any], message_id: int) -> dict[str, Any]:
+        deadline = time.monotonic() + self.timeout_seconds
+        while True:
+            if self.stop_event is not None and self.stop_event.is_set():
+                raise PipelineCancelled("任务已停止")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise NDLOCR48WorkerError(
+                    f"{self.display_name} 响应超时（{self.timeout_seconds:.0f} 秒）"
+                )
+            try:
+                message = target.get(timeout=min(0.25, remaining))
             except queue.Empty:
                 continue
             if message is None:
@@ -302,37 +360,35 @@ class NDLOCR48OcrEngine:
                 )
             if not isinstance(message, dict):
                 continue
-            if message_id is not None and message.get("id") != message_id:
+            if message.get("id") != message_id:
                 continue
             return message
-
-    def _wait_ready(self) -> None:
-        message = self._wait_for(None, self.ready_timeout_seconds)
-        self.actual_device = str(message.get("device") or "")
-        if not message.get("ready"):
-            raise NDLOCR48EngineError(
-                f"{self.display_name} 初始化失败："
-                + str(message.get("error") or "未知错误")
-                + self._stderr_hint()
-                + f"。请确认已运行 {self.install_hint}，并检查模型下载缓存/网络。"
-            )
 
     def recognize(self, image_path: Path) -> list[OcrLine]:
         if self._closed or self._proc.poll() is not None:
             raise NDLOCR48WorkerError(f"{self.display_name} 工作进程已关闭")
-        self._next_id += 1
-        request_id = self._next_id
+        target: queue.Queue[Any] = queue.Queue()
+        with self._pending_lock:
+            if self._closed or self._reader_dead:
+                raise NDLOCR48WorkerError(f"{self.display_name} 工作进程已关闭")
+            self._next_id += 1
+            request_id = self._next_id
+            self._pending[request_id] = target
         path = str(Path(image_path).resolve())
         request = {"id": request_id, "cmd": "ocr", "path": path}
         try:
-            assert self._proc.stdin is not None
-            self._proc.stdin.write(json.dumps(request, ensure_ascii=False) + "\n")
-            self._proc.stdin.flush()
+            with self._write_lock:
+                assert self._proc.stdin is not None
+                self._proc.stdin.write(json.dumps(request, ensure_ascii=False) + "\n")
+                self._proc.stdin.flush()
+            response = self._wait_for(target, request_id)
         except (OSError, ValueError) as exc:
             raise NDLOCR48WorkerError(
                 f"无法向 {self.display_name} 发送请求：{exc}"
             ) from exc
-        response = self._wait_for(request_id, self.timeout_seconds)
+        finally:
+            with self._pending_lock:
+                self._pending.pop(request_id, None)
         if not response.get("ok"):
             raise NDLOCR48EngineError(
                 f"{self.display_name} 识别失败："
@@ -341,9 +397,10 @@ class NDLOCR48OcrEngine:
         return lines_from_ndlocr_json(response.get("lines"))
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
+        with self._closed_lock:
+            if self._closed:
+                return
+            self._closed = True
         process = self._proc
         try:
             if process.poll() is None and process.stdin is not None:
@@ -351,6 +408,9 @@ class NDLOCR48OcrEngine:
                 process.stdin.flush()
         except (OSError, ValueError):
             pass
+        # Wake callers immediately; the worker may be mid-page and is not
+        # allowed to keep a cancelled/failed pipeline waiting for it.
+        self._fail_pending()
         try:
             process.wait(timeout=3)
         except subprocess.TimeoutExpired:

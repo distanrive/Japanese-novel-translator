@@ -36,7 +36,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.api.model, "deepseek-flash")
         self.assertEqual(config.ocr.backend, "ndlocr48")
         self.assertEqual(config.ocr.ndlocr48_device, "auto")
-        self.assertEqual(config.ocr.concurrency, 1)
+        self.assertEqual(config.ocr.lanes, 1)
         self.assertEqual(config.api.reasoning_mode, "max")
         self.assertEqual(config.api.max_output_tokens, 65536)
         self.assertEqual(config.translation.max_source_chars, 9000)
@@ -98,7 +98,7 @@ class ConfigTests(unittest.TestCase):
                         "ocr": {
                             "backend": "not-a-backend",
                             "ndlocr48_device": "USB",
-                            "concurrency": 99,
+                            "lanes": 99,
                             "confidence_threshold": 4,
                             "text_ratio_threshold": 0,
                             "min_reference_chars": 1,
@@ -122,7 +122,7 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(config.api.retries, 0)
             self.assertEqual(config.ocr.backend, "ndlocr48")
             self.assertEqual(config.ocr.ndlocr48_device, "auto")
-            self.assertEqual(config.ocr.concurrency, 4)
+            self.assertEqual(config.ocr.lanes, 2)
             self.assertEqual(config.ocr.text_ratio_threshold, 0.05)
             self.assertEqual(config.ocr.confidence_threshold, 1.0)
             self.assertEqual(config.ocr.min_reference_chars, 20)
@@ -450,7 +450,8 @@ class ConfigTests(unittest.TestCase):
 
                 config = load_config(path)
 
-                self.assertEqual(config.schema_version, 5)
+                self.assertEqual(config.schema_version, CONFIG_SCHEMA_VERSION)
+                self.assertEqual(config.ocr.lanes, 1)
                 self.assertEqual(config.ocr.backend, "ndlocr48")
                 self.assertEqual(config.ocr.ndlocr48_python, "C:/venv/ocr48.exe")
                 self.assertEqual(config.ocr.ndlocr48_device, "cuda")
@@ -475,7 +476,8 @@ class ConfigTests(unittest.TestCase):
                 self.assertEqual(config.runtime.log_keep, 7)
 
                 on_disk = json.loads(path.read_text(encoding="utf-8"))
-                self.assertEqual(on_disk["schema_version"], 5)
+                self.assertEqual(on_disk["schema_version"], CONFIG_SCHEMA_VERSION)
+                self.assertEqual(on_disk["ocr"]["lanes"], 1)
                 self.assertEqual(on_disk["ocr"]["backend"], "ndlocr48")
                 for retired in RETIRED_OCR_FIELDS:
                     self.assertNotIn(retired, on_disk["ocr"])
@@ -487,6 +489,38 @@ class ConfigTests(unittest.TestCase):
                 self.assertEqual(len(backups), 1)
                 self.assertEqual(backups[0].read_text(encoding="utf-8"), raw)
                 self.assertEqual(json.loads(raw)["schema_version"], 4)
+
+    def test_schema5_to_6_migrates_ocr_worker_count_to_lanes(self) -> None:
+        cases = ((1, 1), (2, 2), (3, 2), (4, 2), ("2", 2))
+        for legacy_value, expected_lanes in cases:
+            with self.subTest(legacy_value=legacy_value), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "config.json"
+                original = {
+                    "schema_version": 5,
+                    "ocr": {
+                        "backend": "ndlocr48",
+                        "ndlocr48_device": "cuda",
+                        "concurrency": legacy_value,
+                        "confidence_threshold": 0.88,
+                    },
+                    "runtime": {"log_keep": 7},
+                }
+                raw = json.dumps(original, ensure_ascii=False, indent=2)
+                path.write_text(raw, encoding="utf-8")
+
+                config = load_config(path)
+
+                self.assertEqual(config.schema_version, CONFIG_SCHEMA_VERSION)
+                self.assertEqual(config.ocr.lanes, expected_lanes)
+                self.assertEqual(config.ocr.confidence_threshold, 0.88)
+                on_disk = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(on_disk["schema_version"], CONFIG_SCHEMA_VERSION)
+                self.assertEqual(on_disk["ocr"]["lanes"], expected_lanes)
+                self.assertNotIn("concurrency", on_disk["ocr"])
+                self.assertEqual(on_disk["runtime"]["log_keep"], 7)
+                backups = list(Path(tmp).glob("config.json.bak.*"))
+                self.assertEqual(len(backups), 1)
+                self.assertEqual(backups[0].read_text(encoding="utf-8"), raw)
 
     def test_deepseek_standard_settings_and_glossary_toggle_roundtrip(self) -> None:
         config = AppConfig().normalize()

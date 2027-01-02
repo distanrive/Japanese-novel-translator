@@ -22,8 +22,8 @@
   │     其余页面在 OCR 后用文字密度、置信度和图像统计分类。
   │
   ├─ 2. 本地 OCR（NDLOCR-Lite 检测 + 48px 识别）
-  │     K 个常驻完整 OCR worker（K=ocr.concurrency，默认 1，最大 4）；
-  │     主进程动态派发页、唯一写 ocr_raw/manifest/日志；
+  │     1 个常驻共享 OCR 进程、1 套检测器/48px 模型（ocr.lanes 默认 1、最大 2）；
+  │     工作进程内检测线程与识别线程流水，主进程按页派发并唯一写 ocr_raw/manifest/日志；
   │     输出保留每行坐标、置信度与后端原始读序（source_index）。
   │
   ├─ 3. 文本清理与段落重建
@@ -45,7 +45,7 @@
         同时生成日文与中文 Markdown、插图资源、报告与机器译文快照。
 ```
 
-阶段之间仍按书串行。单个任务内的并发只发生在 OCR 页级、翻译分块级和段落合并批次级；不同文件夹在 GUI/CLI 中仍由后端串行排队。
+阶段之间仍按书串行。单个任务内的并发只发生在 OCR 共享模型的页面 lane、翻译分块级和段落合并批次级；不同文件夹在 GUI/CLI 中仍由后端串行排队。
 
 ## 3. OCR 子系统
 
@@ -71,21 +71,22 @@
 
 不要为了并行或提速直接改这些值；如未来开放为配置，必须纳入 OCR 缓存/算法签名并重新做 gold 回归。
 
-### 3.3 页级多进程（`ocr.concurrency`）
+### 3.3 单进程共享模型与页面 lane（`ocr.lanes`）
 
-- **配置**：`ocr.concurrency`，允许 1–4，默认且推荐 1；大于 1 为实验性设置，仅在本机实测更快时使用。配置页显示在“OCR 设置”中，CLI 用 `--ocr-concurrency N`，后端白名单包含该字段。`CONFIG_SCHEMA_VERSION` 保持 5，旧配置缺字段时取默认 1。
-- **结构**：一次解析任务内启动 `min(K, 待处理页数)` 个相互独立的 `NDLOCR48OcrEngine`（每个是完整 worker 子进程，模型各加载一次）。每个 engine 由一条专属 lane 线程调用；主线程维护动态页队列并唯一负责 `evaluate_lines`、原子写 `work/ocr_raw/page_XXXX.json`、更新并保存 manifest、写日志与进度。
-- **启动**：各 worker 的模型初始化并行执行以缩短启动时间；任一 worker 初始化失败时，关闭已成功的兄弟 worker，不创建半残池；初始化期间的取消也会清理已启动 worker。
-- **K=1**：走同一套结构但只创建一个 worker、一条 lane，保持原先的逐页串行行为与停止即停语义。
-- **结果与顺序**：页级别结果通过 `queue.Queue` 回传主线程，按页号定位目标页；manifest 页数组、`document.json` 与导出的顺序仍由 manifest 页序和页内读序决定，与完成顺序无关。
+- **配置**：`ocr.lanes`，允许 1–2，默认 `1`。配置页显示在“OCR 设置”中的“OCR 流水线 lane 数”，CLI 用 `--ocr-lanes N`，后端白名单包含该字段。`CONFIG_SCHEMA_VERSION` 为 6；schema 5 → 6 会先备份原文件，再把旧的 `ocr.concurrency` 迁移为 `ocr.lanes`（1/2 保持不变，3/4 收敛为 2，其他值回退 1）并删除旧键。新配置缺字段时取默认 1。
+- **结构**：一次解析任务只启动 **1 个** `NDLOCR48OcrEngine`（一个 `ndlocr48_worker.py` 子进程），加载一套检测器、一套 48px 模型、一份 CUDA 上下文和缓存池。worker 内检测线程读取页面并执行 ONNX 检测/版面/读序；有界识别队列把（原图、行框）交给识别线程，识别线程串行调用同一个 48px 模型，回填结果后按请求 ID 发 JSON 响应。
+- **lane 语义**：主进程最多启动 `min(ocr.lanes, 待处理页数)` 条 lane 线程，它们并发调用同一个 thread-safe engine。engine 为每个请求分配唯一 ID 和独立响应队列，reader 线程按 ID 分发，所以响应可以乱序；`lane=1` 同时只有一页在途、保持逐页串行，`lane=2` 最多两页在途，让 CPU 检测/预处理与 GPU 48px 识别流水重叠。lane 不是 OCR 进程数，也不会复制模型或 CUDA 缓存。
+- **主线程唯一写盘**：lane 返回的页结果仍回主线程，由主线程独占 `evaluate_lines`、原子写 `work/ocr_raw/page_XXXX.json`、更新并保存 manifest、写日志与进度。页顺序仍由 manifest/页内读序决定，完成顺序不会改变导出。
+- **初始化与关闭**：engine 只创建一次；初始化失败或取消直接抛出并清理该进程，不再存在多 worker 兄弟清理。engine `close()` 可重复调用；关闭时先发送 `quit`、唤醒所有等待中的 lane，必要时终止子进程。worker 正常关闭会停止检测线程、丢弃尚未开始的排队页面并退出识别线程；取消/超时/崩溃路径由 engine 的 reader-EOF 或超时抛出 `NDLOCR48WorkerError`，所有 in-flight 调用共同解除。
 - **页面局部失败**（worker 返回 `ok:false`，如坏图或识别异常）：
-  - `continue_on_page_error=False`（CLI 默认）：主线程立即停止派发新页，等待已在途页完成并把成功结果写入缓存，然后抛出错误；默认按页号最小的失败页报告，错误信息不确定时以 fatal 错误优先。
-  - `continue_on_page_error=True`（GUI 默认勾选）：该页 `mark_page_failed` 并写入失败报告，记录 WARN，然后在该 engine 上补一条新 lane 继续处理剩余页。
-- **环境级失败**（`NDLOCR48WorkerError`：worker 退出、响应超时、进程已关闭、无法发送请求）：`engine_fatal=True`。无论是哪种继续模式，都停止派发、关闭全部 worker、抛出错误；当前页不标记为普通失败，保持 pending 以便下次重试。页面局部识别失败仍是普通 `NDLOCR48EngineError`，两者的区别在引擎层定义。
-- **取消**：`stop_event` 置位后，各 engine 的等待逻辑抛出 `PipelineCancelled`；主线程停止派发、关闭全部 worker、等待 lane 退出；已完成的页保留，未完成页不写 done/raw。
-- **设备一致性**：引擎 ready 消息中的实际设备记录在 `actual_device`；多个 worker 设备不一致时记录 WARN；全部为 `cpu` 且 K>1 时提示 CPU 争用可能使收益有限；只要 K>1 且使用 CUDA，就记录“实验性设置、共用 GPU 可能变慢”的 WARN。`run_summary.json` 记录 `ocr.concurrency`、`ocr.workers_used`、`ocr.devices`。
-- **缓存兼容与实测**：并行只改变调度，不改变每页的输入、模型、读序或缓存格式；`ocr_signature` 不包含并发数。同一本书的 199 个 OCR 页实测（两个 worker 均报告 `cuda`）：K=2 OCR 阶段 11 分 36 秒，切回 K=1 的回归测试 OCR 阶段 7 分 45 秒（此前一次 K=1 为 7 分 54 秒），恢复到此前的串行水平；199/199 页 `ocr_raw` 完全相同。这说明当前完整 worker 池在该 GPU 上受争用影响，不能作为默认提速方案；默认保持 1。这里的真实耗时来自用户运行后的只读日志/缓存比较，不是助手的真实 OCR 调用。
-- **不做的事**：不把同一个 engine 分给多线程；不让 worker 直接写 manifest/raw；不先拆“1 检测 + N 识别”；不修改 48px 算法参数；不支持多个独立程序实例写同一输出目录。
+  - `continue_on_page_error=False`（CLI 默认）：立即停止派发新页，等待另一条在途 lane 完成并落盘成功页，然后抛出错误；按页号最小失败页报告，fatal 优先。
+  - `continue_on_page_error=True`（GUI 默认勾选）：该页 `mark_page_failed` 并写入失败报告、记录 WARN，然后在同一个健康共享 engine 上重启一条 lane，继续剩余页。
+- **环境级失败**（`NDLOCR48WorkerError`：worker 退出、响应超时、进程已关闭、无法发送请求）：`engine_fatal=True`，即使继续模式也会停止派发、关闭共享进程并抛错；当前页保持 pending 以便下次重试。普通页面识别失败仍是 `NDLOCR48EngineError`。
+- **取消**：`stop_event` 置位后，等待引擎响应的 lane 抛出 `PipelineCancelled`；主线程停止派发、关闭共享 engine、等待 lane 退出；已完成页保留，未完成页保持 pending 且不写 raw。
+- **设备与报告**：实际设备只有 `cuda`/`cpu` 之一；`lane>1` 且设备为 CPU 时记录争用可能限制收益的 WARN。`run_summary.json.ocr` 记录 `lanes`（配置值）、`lanes_used`（实际启动的 lane 数）、`workers_used`（实际 OCR 进程数，0 或 1）、`model_sharing=true`、`devices`。
+- **显存与性能**：GPU OCR 推荐至少 4 GB 显存；`lane=2` 要求至少 6 GB 显存（应包含桌面/远程桌面和其他 GPU 程序占用）。本机 RTX 4060 8 GB：84 页（78 OCR 页）lane=1 184 秒、lane=2 159 秒（约快 13.6%，两组峰值总显存都约 3.8 GB），78/78 raw 一致；完整书 199 OCR 页 lane=2 的 OCR 阶段 398 秒、总耗时 401 秒、峰值 4339 MiB，对比历史 K=1 的 OCR 465 秒/总 468 秒约快 14.4%，旧 K=2 的 696 秒约快 42.8%，199/199 raw 一致。加速来自隐藏 CPU 检测/预处理，单模型识别仍串行，不能期待 2 倍，也不保证所有机器都是该数值。
+- **缓存兼容与技术边界**：共享拓扑只改变调度，不改变每页输入、模型、48px 参数、读序、缓存格式或 `ocr_signature`。不再支持旧的多完整 worker 池；`ocr.lanes` 大于 2 会被归一化到 2。不先拆“1 检测 + N 识别”，不允许 worker 直接写 manifest/raw，不支持多个独立程序实例写同一输出目录。
+- **已知限制**：主模型/缓存仍是一套；lane=2 期间检测和识别线程会争用 CPU，通常收益 14%–18% 但仍需按机器验证。显存/内存不足时用 lane=1；不修改 48px 算法或 `beams` 来换并行。
 
 ## 4. 日志与进度
 
@@ -184,7 +185,7 @@ reporter.progress(phase, current, total, message)
 
 ```json
 {
-  "schema_version": 5,
+  "schema_version": 6,
   "api": {
     "provider": "deepseek",
     "protocol": "openai_chat",
@@ -202,7 +203,7 @@ reporter.progress(phase, current, total, message)
     "backend": "ndlocr48",
     "ndlocr48_python": "",
     "ndlocr48_device": "auto",
-    "concurrency": 1,
+    "lanes": 1,
     "confidence_threshold": 0.82,
     "text_ratio_threshold": 0.65,
     "min_reference_chars": 260,
@@ -249,7 +250,7 @@ reporter.progress(phase, current, total, message)
 
 - `api_key_encrypted` / `api.api_keys_encrypted` 由 GUI 用 DPAPI 写入，不是人工填写字段；不要手动把明文 Key 写进 JSON。
 - `api.provider`/`api.protocol` 恒为 `deepseek`/`openai_chat`；`api.model` 仅 `deepseek-flash` / `deepseek-v4-pro`；`api.reasoning_mode` 为 `off/low/high/max`（默认 `max`），同时控制主翻译与自动术语表；`api.reasoning_budget_tokens` 恒为 0（兼容旧报告字段）。
-- `ocr` 只保留 `backend`（固定 `ndlocr48`）、`ndlocr48_python`、`ndlocr48_device`、`concurrency` 与质量/报告字段 `confidence_threshold` / `text_ratio_threshold` / `min_reference_chars` / `strip_ruby` / `ruby_width_ratio` / `strict_gate`。修改 `strip_ruby`/`ruby_width_ratio` 目前不会刷新已缓存页的质量指标（已知缺陷，默认流程不触发；调整前请先了解这一点或先清空对应 OCR 缓存）。
+- `ocr` 只保留 `backend`（固定 `ndlocr48`）、`ndlocr48_python`、`ndlocr48_device`、`lanes`（1–2，默认 1）与质量/报告字段 `confidence_threshold` / `text_ratio_threshold` / `min_reference_chars` / `strip_ruby` / `ruby_width_ratio` / `strict_gate`。修改 `strip_ruby`/`ruby_width_ratio` 目前不会刷新已缓存页的质量指标（已知缺陷，默认流程不触发；调整前请先了解这一点或先清空对应 OCR 缓存）。
 - `translation.concurrency` 与 `paragraph_merge.concurrency` 允许 1–256；1 为串行。`paragraph_merge.reasoning_mode` 默认 `high`，显式 `off/low/max` 保留。段落合并输出上限沿用 `api.max_output_tokens`。
 - `runtime.log_keep` 为每类日志保留的份数（含当前文件；0 不保留历史）。
 - DeepSeek 账号并发额度（`deepseek-flash` 2500 / `deepseek-v4-pro` 500，账号级）只是允许同时在途的上限，不等于单请求速率恒定；出现 429/排队/明显变慢应降低应用侧并发。
@@ -290,7 +291,7 @@ reporter.progress(phase, current, total, message)
 --export-only              只从缓存 OCR 与机器译文快照重新导出
 --ndlocr48-python PATH     指定 NDLOCR+48px 独立环境的 python.exe
 --ndlocr48-device auto|cpu|cuda  48px 识别设备
---ocr-concurrency N        同书 OCR 并发进程数（1–4，默认 1；大于 1 为实验性设置）
+--ocr-lanes N              OCR 页面流水线 lane 数（1–2，默认 1；共享一个模型进程，2 要求至少 6 GB 显存）
 --model deepseek-flash|deepseek-v4-pro
 --reasoning-mode off|low|high|max
 --translation-concurrency N  主翻译并发（1–256，默认 64）
@@ -364,10 +365,10 @@ reporter.progress(phase, current, total, message)
 - 配置页：五张卡片（API、文件名过滤词库、OCR、翻译、段落合并），固定底部保存栏。`scripts/ui/config_layout_column.gd` 约束居中列与滚动条槽；`tests/godot_config_layout_probe.gd` 是离线几何探针（当前预期 5 个数值网格）。修改布局后应重跑 `tests.test_godot_ui`。
 - 关于页：显示后端环境、OCR 版本/校验状态，并提供准备 OCR 环境的入口；环境探测异步加载。
 - 通信：`scripts/autoload/net_client.gd` ↔ `godot_gui/backend/main.py`，JSON 命令与事件。认证使用每次运行生成的 256-bit 令牌：后端发 `auth_challenge`，前端回 nonce 与 HMAC 证明；令牌/nonce/proof 不进入命令行、配置、日志或 URL。后端监听 `127.0.0.1`，`--dev-no-auth` 仅供显式本地调试。
-- 后端配置白名单 `_CONFIG_SCHEMA` 包含 `ocr.concurrency`；`config_set` 只更新前端提交的字段。API Key 有独立命令并只以密文回传状态。
+- 后端配置白名单 `_CONFIG_SCHEMA` 包含 `ocr.lanes`；`config_set` 只更新前端提交的字段。API Key 有独立命令并只以密文回传状态。
 - 作业：每次 `job_start` 冻结一份不含密文的配置快照；后端为任务启动 `novel_translator.godot_worker`，worker 以 `EVENT_PREFIX` JSON 行输出 log/progress/error/result 事件。日志级别由 pipeline 传出的真实 INFO/WARN/ERROR 决定；DEBUG 与明细日志不发送给 GUI。
 - `BackendLauncher` 负责探测 Python、自动拉起后端、在最后一个前端退出时收尾；`run_gui.bat` 在缺少 Godot 导入缓存时先自动导入资源。`.godot/` 是 Godot 导入缓存，不能删除。
-- 配置带顶层 `schema_version`（当前 5）；损坏 JSON、字段类型错误、未知字段/不支持的版本会先备份为 `config.json.bak.<UTC 时间戳>` 并返回 `ConfigError`/`config_error`，不会静默用默认值覆盖。
+- 配置带顶层 `schema_version`（当前 6）；损坏 JSON、字段类型错误、未知字段/不支持的版本会先备份为 `config.json.bak.<UTC 时间戳>` 并返回 `ConfigError`/`config_error`，不会静默用默认值覆盖。
 
 ## 11. 开发、测试与发布
 
@@ -387,7 +388,7 @@ uv lock --check
 ```
 
 - 测试全部离线：使用 `127.0.0.1` 假 HTTP、假 OCR/翻译/术语表客户端；不访问外部网络、不调用真实 DeepSeek/Search/OCR、不加载真实 GPU/OCR 模型、不读取真实 `config.json`。
-- 覆盖：配置与 DPAPI、图片扫描与清单缓存、OCR 读序/振假名/质量、页级 OCR 并发（真实重叠、乱序完成、失败/取消/启动失败/续跑边界）、文本清理与段落重建、提示词与确定性审计、自动术语表、DeepSeek 请求与重试、翻译分块/合并批次并发与缓存线程安全、日志分层/级别/敏感明细隔离、阶段复用与故障隔离、Godot UI 契约与无头冒烟、WebSocket 后端协议等。
+- 覆盖：配置与 DPAPI、图片扫描与清单缓存、OCR 读序/振假名/质量、共享 OCR engine 的多请求 ID 路由/乱序响应、页面 lane 重叠与 lane=1 串行、失败/取消/致命错误/续跑边界、文本清理与段落重建、提示词与确定性审计、自动术语表、DeepSeek 请求与重试、翻译分块/合并批次并发与缓存线程安全、日志分层/级别/敏感明细隔离、阶段复用与故障隔离、Godot UI 契约与无头冒烟、WebSocket 后端协议等。
 - 无 OpenCV 的主环境会按设计跳过 1 项 48px 裁切测试。当前测试数量会在每次发版时同步到 CHANGELOG；以实际运行结果为准。
 - 本地只保留测试，不要求 GitHub Actions workflow。
 

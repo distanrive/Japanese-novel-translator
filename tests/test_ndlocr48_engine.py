@@ -4,6 +4,7 @@ import importlib.util
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -272,6 +273,67 @@ class NDLOCR48EngineProtocolTests(unittest.TestCase):
                 self.assertEqual([line.text for line in lines], ["「テスト」"])
                 self.assertEqual(engine.device, "auto")
                 self.assertEqual(engine.actual_device, "cpu")
+            finally:
+                engine.close()
+                engine.close()
+
+    def test_concurrent_requests_are_correlated_and_may_finish_out_of_order(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            worker = Path(tmp) / "worker.py"
+            worker.write_text(
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "print(json.dumps({'ready': True, 'device': 'cpu'}), flush=True)",
+                        "requests = [json.loads(sys.stdin.readline()) for _ in range(2)]",
+                        "for req in reversed(requests):",
+                        "    text = 'second' if req['path'].endswith('second.png') else 'first'",
+                        "    print(json.dumps({'id': req['id'], 'ok': True, 'lines': [",
+                        "        {'boundingBox': [[0, 0], [0, 20], [10, 0], [10, 20]],",
+                        "         'text': text, 'isTextline': 'true',",
+                        "         'confidence': 0.9}]}, ensure_ascii=False), flush=True)",
+                        "for raw in sys.stdin:",
+                        "    if json.loads(raw).get('cmd') == 'quit':",
+                        "        break",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            first = Path(tmp) / "first.png"
+            second = Path(tmp) / "second.png"
+            first.write_bytes(b"fake")
+            second.write_bytes(b"fake")
+            engine = NDLOCR48OcrEngine(
+                python_executable=Path(sys.executable),
+                worker_path=worker,
+                timeout_seconds=10,
+                ready_timeout_seconds=10,
+            )
+            results: dict[str, list[str]] = {}
+            errors: list[BaseException] = []
+            lock = threading.Lock()
+
+            def call(name: str, path: Path) -> None:
+                try:
+                    lines = engine.recognize(path)
+                    with lock:
+                        results[name] = [line.text for line in lines]
+                except BaseException as exc:  # noqa: BLE001
+                    with lock:
+                        errors.append(exc)
+
+            try:
+                threads = [
+                    threading.Thread(target=call, args=("first", first)),
+                    threading.Thread(target=call, args=("second", second)),
+                ]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(timeout=5.0)
+                self.assertFalse(any(thread.is_alive() for thread in threads))
+                self.assertEqual(errors, [])
+                self.assertEqual(results, {"first": ["first"], "second": ["second"]})
             finally:
                 engine.close()
 

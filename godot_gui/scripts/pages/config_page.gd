@@ -69,7 +69,7 @@ var _hint_reset_button: Button
 var _max_source_spin: SpinBox
 var _max_blocks_spin: SpinBox
 var _translation_concurrency_spin: SpinBox
-var _ocr_concurrency_spin: SpinBox
+var _ocr_lanes_spin: SpinBox
 var _glossary_edit: LineEdit
 var _series_glossary_edit: LineEdit
 var _prompt_edit: LineEdit
@@ -462,13 +462,13 @@ func _build_ocr_group() -> TitledGroup:
 	backend_label.text = "NDLOCR-Lite 检测 + 48px 识别（本地，默认）"
 	box.add_child(_field("识别引擎", backend_label,
 			"用 NDLOCR-Lite 定位文本行，再用 48px 识别模型逐行识别；保留竖排引号/标点并提高汉字准确率，不调用收费 OCR API。"))
-	_ocr_concurrency_spin = _spin(1, 4, 1)
+	_ocr_lanes_spin = _spin(1, 2, 1)
 	box.add_child(_metric_grid([
-		_grid_field("OCR 并发进程数", _ocr_concurrency_spin,
-				"同一本书同时运行的本地 OCR 进程数（1–4，默认 1）。"
-				+ "1=串行，推荐保持 1；大于 1 为实验性设置，多个进程共用同一 GPU 时"
-				+ "可能因争用而变慢，仅在本机实测更快时使用。"
-				+ "每个进程都会独立加载完整模型并占用更多显存/内存。"),
+		_grid_field("OCR 流水线 lane 数", _ocr_lanes_spin,
+				"同一本书允许同时在途的 OCR 页面 lane 数（1–2，默认 1）。"
+				+ "始终只有一个 OCR 进程、一套模型和缓存；1=逐页串行，"
+				+ "2=一页检测/预处理时另一页识别，实测可缩短 OCR 阶段约 14%。"
+				+ "GPU OCR 推荐至少 4 GB 显存；lane=2 要求至少 6 GB 显存。"),
 	]))
 	var note := Label.new()
 	note.text = (
@@ -1247,7 +1247,7 @@ func _form_state() -> Dictionary:
 		"api.reasoning_mode": _combo_metadata(_reasoning_combo),
 		"api.reasoning_budget_tokens": int(_reasoning_budget_spin.value),
 		"ocr.backend": "ndlocr48",
-		"ocr.concurrency": int(_ocr_concurrency_spin.value),
+		"ocr.lanes": int(_ocr_lanes_spin.value),
 		"filename_hints.cover": _hint_form_value(_hint_cover_edit),
 		"filename_hints.illustration": _hint_form_value(_hint_illustration_edit),
 		"filename_hints.toc": _hint_form_value(_hint_toc_edit),
@@ -1307,7 +1307,7 @@ func _apply_config(msg: Dictionary) -> void:
 
 	var fallback_url := str(spec.get("base_url", "https://api.deepseek.com")) if not spec.is_empty() else "https://api.deepseek.com"
 	_base_url_edit.text = str(api.get("base_url", fallback_url))
-	_ocr_concurrency_spin.value = float(ocr.get("concurrency", 1))
+	_ocr_lanes_spin.value = float(ocr.get("lanes", 1))
 	var model_value := str(api.get("model", ""))
 	if model_value.is_empty() and not spec.is_empty():
 		model_value = str(spec.get("default_model", ""))
@@ -1794,7 +1794,7 @@ func _on_save() -> void:
 		},
 		"ocr": {
 			"backend": "ndlocr48",
-			"concurrency": int(_ocr_concurrency_spin.value),
+			"lanes": int(_ocr_lanes_spin.value),
 		},
 		"filename_hints": {
 			"cover": _split_hint_tokens(_hint_cover_edit.text),

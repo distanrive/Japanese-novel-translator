@@ -121,7 +121,7 @@ class GodotGuiContractTests(unittest.TestCase):
             "上下文段落数",
             "翻译并发数",
             "合并并发数",
-            "OCR 并发进程数",
+            "OCR 流水线 lane 数",
             "保留日志份数",
             "提取术语候选（待审）",
             "自动生成术语表（解析后、翻译前）",
@@ -141,6 +141,10 @@ class GodotGuiContractTests(unittest.TestCase):
         self.assertIn('"filename_hints": {', config)
         self.assertIn('"filename_hints.blank": _hint_form_value(_hint_blank_edit)', config)
         self.assertIn("_default_hint_tokens", config)
+        self.assertIn("_ocr_lanes_spin = _spin(1, 2, 1)", config)
+        self.assertIn('"ocr.lanes": int(_ocr_lanes_spin.value)', config)
+        self.assertIn('"lanes": int(_ocr_lanes_spin.value)', config)
+        self.assertNotIn('"ocr.concurrency"', config)
         self.assertIn("_env_request_id = NetClient.send_command", about)
         self.assertIn("_model_request_id = NetClient.send_command", about)
         self.assertIn('int(msg.get("id", 0)) != _env_request_id', about)

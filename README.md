@@ -2,7 +2,7 @@
 
 <p align="center"><img src="assets/icon.png" width="92" alt="应用图标"></p>
 
-把**整本扫描版日文轻小说的图片文件夹**识别成文字，用 DeepSeek 翻译成简体中文，并导出带插图的 Markdown。当前版本 **2.3.0**。
+把**整本扫描版日文轻小说的图片文件夹**识别成文字，用 DeepSeek 翻译成简体中文，并导出带插图的 Markdown。当前版本 **2.4.0**。
 
 - **输入**：一个文件夹，第一层直接放扫描图（`jpg/jpeg/png/webp/bmp/tif/tiff`）。
 - **输出**：输入文件夹旁边的 `<文件夹名>_output/`，包含日文原文和中文 Markdown、插图资源、逐页缓存与质量报告。
@@ -13,7 +13,7 @@
 
 ## 主要能力
 
-- **本地 OCR**：NDLOCR-Lite 检测/版面/读序 + 48px 行识别，不调用收费 OCR API。同一本书内可以按页交给多个常驻 OCR 进程并发识别（`ocr.concurrency`，默认且推荐 `1` 串行；大于 1 为实验性设置，允许 1–4，仅在本机实测更快时使用）。
+- **本地 OCR**：NDLOCR-Lite 检测/版面/读序 + 48px 行识别，不调用收费 OCR API。一个共享 OCR 进程只加载一套模型和显存缓存；`ocr.lanes`（默认 `1`，允许 `1–2`）控制页面流水线深度。`lane=2` 让一页的检测/预处理与另一页的 48px 识别重叠，本机实测 OCR 阶段缩短约 **14%**。GPU OCR 推荐至少 4 GB 显存，`lane=2` 要求至少 6 GB 显存。
 - **自动术语表**：解析完成之后、翻译开始之前，仅根据解析正文与日文/中文维基百科生成术语表；手工术语表始终优先。
 - **DeepSeek 翻译**：只使用 DeepSeek 官方 API，模型为 `deepseek-flash`（默认）或 `deepseek-v4-pro`；逐块校验、定向修正，并缓存已译分块。
 - **书内并发**：主翻译分块与段落合并批次各自有界并发（默认各 64，可设 1–256）。
@@ -49,7 +49,7 @@ python scripts\install_ndlocr48.py --device auto
 4. 在“工作”页拖入整本扫描图文件夹，或点“添加文件夹…”。每个文件夹的第一层应直接包含扫描图。
 5. 选择运行选项后点“开始”或“全部开始”。后端一次只处理一个文件夹；日志区上方只显示 OCR、翻译、合并三条阶段进度条（准备、整理、术语表、导出阶段不显示进度条），队列表格中的“进度”列仍显示任务总进度。日志区只显示阶段、真正的警告/错误和结果。
 
-“配置”页管理 API、文件名过滤词库、OCR 并发进程数、翻译和段落合并；OCR 的阈值类字段与“严格质量检查”请通过配置文件或 CLI 设置，当前界面不提供这些开关。
+“配置”页管理 API、文件名过滤词库、OCR 流水线 lane 数、翻译和段落合并；OCR 的阈值类字段与“严格质量检查”请通过配置文件或 CLI 设置，当前界面不提供这些开关。
 
 ### 命令行
 
@@ -63,7 +63,7 @@ python main.py -i examples\sample_book -o examples\output --parse-only
 
 ```powershell
 $env:DEEPSEEK_API_KEY = "sk-..."
-python main.py -i examples\sample_book -o examples\output --ocr-concurrency 2
+python main.py -i examples\sample_book -o examples\output --ocr-lanes 2
 ```
 
 复用已有结果：
@@ -81,7 +81,7 @@ python main.py -i examples\sample_book -o examples\output --export-only
 --reuse-ocr              只复用兼容且齐全的 OCR 缓存，不加载 OCR 引擎
 --translate-only         复用 OCR，重新生成术语表（若开启）并翻译导出
 --export-only            只从已有 OCR 与机器译文快照重新导出
---ocr-concurrency N      同一本书同时运行的 OCR 进程数（1–4，默认 1；大于 1 为实验性设置）
+--ocr-lanes N            OCR 页面流水线 lane 数（1–2，默认 1；共享一个模型进程，2 实测可缩短 OCR 约 14%）
 --translation-concurrency N  主翻译同时进行的请求数（1–256，默认 64）
 --merge-paragraphs / --no-merge-paragraphs  本次开启/关闭段落合并
 --merge-concurrency N    合并同时进行的批次数（1–256，默认 64）
@@ -103,14 +103,16 @@ python main.py -i examples\sample_book -o examples\output --export-only
 - GUI 保存的 Key 用 Windows DPAPI 加密后写入配置；CLI 优先读 `DEEPSEEK_API_KEY` 环境变量，`.env` 也可提供。Key 不会写入日志、报告或 Markdown。
 - 页面上的“测试连接”和“获取模型”都会访问 DeepSeek API；“测试连接”会产生极少量 token 费用。
 
-### OCR 并发
+### OCR lane 与显存
 
-- `ocr.concurrency` 控制**一次解析任务内**同时运行的完整 OCR 进程数（1–4），默认 `1`。**推荐保持 `1`**；大于 1 属于实验性设置，仅在你自己的机器上实测更快时使用。
-- 实测提醒：同一本书的 199 个 OCR 页、两个 worker 都报告 `cuda` 时，K=2 的 OCR 阶段为 11 分 36 秒；切回 K=1 回归测试的 OCR 阶段为 7 分 45 秒（此前一次 K=1 为 7 分 54 秒），恢复到此前的串行水平，而逐页 `ocr_raw` 输出完全一致。当前完整 worker 池会重复加载模型并让多个进程共用同一块 GPU，容易因 GPU/显存争用变慢；CPU 模式下并发识别同样可能因争用变慢。不要把它当作稳定的提速开关。
-- 每个 OCR 进程都会独立加载模型，显存/内存占用随并发数增加；出现 OOM 或变慢时请回到 `1`。
-- 这是同书页级并发：页之间互不依赖，结果仍按页号写入同一份 manifest，完成顺序不会改变导出顺序。
-- **不要**为了并发而同时启动多个独立程序实例写同一个输出目录；它们会重复识别并互相覆盖状态文件。GUI 多开窗口也共享同一个后端串行队列。
-- 本版本不改动 48px 的检测/识别参数、读序、缓存格式和 OCR 签名。
+- `ocr.lanes` 控制一次解析任务中**允许同时在途的 OCR 页面数**，默认 `1`，允许 `1–2`。无论 lane 是多少，都只启动 **1 个 OCR 进程、1 套检测器和 48px 模型、1 份 CUDA 缓存**。
+- `lane=1` 逐页串行；`lane=2` 时，一页正在 GPU 上做 48px 识别，另一页可以同时做 CPU 检测/预处理，因此通常能缩短 OCR 阶段，但识别模型本身仍然串行。CLI 使用 `--ocr-lanes 2`，GUI 在“OCR 流水线 lane 数”中设置。
+- **显存要求**：GPU OCR 推荐至少 **4 GB** 显存；`lane=2` 要求至少 **6 GB** 显存。这里的数值指整张卡的可用显存，并应为 Windows 桌面、远程桌面（例如 Todesk 约 0.4 GB）和其他 GPU 程序留出余量；本机整本峰值已达 4.2 GB，4 GB 是起步推荐，长书或桌面占用较多时建议 6 GB。GPU 显存不足时请改用 CPU；`lane=2` 余量不足时保持 `lane=1`。
+- 本机 RTX 4060 8 GB 实测：同一批 84 页（78 个 OCR 页）`lane=1` 为 184 秒、`lane=2` 为 159 秒（约快 **13.6%**），78/78 页 `ocr_raw` 一致，两组峰值总显存都约 3.8 GB；完整书 199 个 OCR 页的 OCR 阶段为 **6 分 38 秒（398 秒）**、仅解析总耗时约 401 秒，对比历史 K=1 的 7 分 45 秒约快 **14.4%**，199/199 页 OCR 结果一致，峰值总显存 4339 MiB。实际提升取决于书的内容、CPU、GPU 和桌面占用，不代表 2 倍加速。
+- **CPU 模式下建议保持 `lane=1`**：检测和识别都使用 CPU，`lane=2` 可能因线程争用而没有明显收益。
+- 同书页级流水不改变页序：结果仍按页号写入同一份 manifest，完成先后不会改变导出顺序。
+- **不要**同时启动多个独立程序实例写同一个输出目录；它们会重复识别并互相覆盖状态文件。GUI 多开窗口也共享同一个后端串行队列。
+- 本版本不改动 48px 的检测/识别参数、读序、缓存格式和 OCR 签名；从 2.3.0 升级时，旧的 `ocr.concurrency` 会先备份配置，再自动迁移为 `ocr.lanes`（旧值 1/2 保持不变，3/4 合并为 2）。
 
 ### 自动术语表
 
@@ -184,7 +186,7 @@ mybook_output/
 - 缺少 API Key：GUI“配置”页保存，或 CLI 设置 `DEEPSEEK_API_KEY`；只解析不需要 Key。
 - OCR 环境缺失：运行 `python scripts\install_ndlocr48.py --device auto`，或“关于”页点“准备 OCR 模型”。
 - 失败页：查看 `work/reports/failed_pages.csv`；“失败页跳过并继续”只跳过 OCR 单页错误，不跳过翻译 API 错误。下一次正常运行会再次尝试可重试的 OCR 失败页。
-- OCR 并发导致变慢/OOM：把 `ocr.concurrency` 调回 `1`；仍有问题查看 `run_detail.log` 与 `work/reports/ocr_quality.md`。
+- OCR `lane=2` 导致变慢/OOM：把 `ocr.lanes` 调回 `1`，并确认 GPU 显存满足至少 4 GB（lane=2 至少 6 GB）；仍有问题查看 `run_detail.log` 与 `work/reports/ocr_quality.md`。
 - 翻译/合并异常或截断：查看 `run.log`、`work/reports/translation_audit.*` 与 `work/reports/paragraph_merge.json`；失败批会在报告中列出。
 
 ## 版权与使用责任声明
@@ -209,7 +211,7 @@ mybook_output/
 
 ## 开发与测试
 
-面向开发者的实现细节、完整配置参考、全部 CLI 参数、OCR 并发设计、提示词/审计、Godot 协议、测试与发布检查见 [`DEVELOPMENT.md`](DEVELOPMENT.md)。
+面向开发者的实现细节、完整配置参考、全部 CLI 参数、OCR lane 与共享模型设计、提示词/审计、Godot 协议、测试与发布检查见 [`DEVELOPMENT.md`](DEVELOPMENT.md)。
 
 ```powershell
 conda activate novel-translator

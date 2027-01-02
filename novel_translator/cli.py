@@ -75,10 +75,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="NDLOCR+48px 识别设备：auto（默认）/cpu/cuda",
     )
     parser.add_argument(
-        "--ocr-concurrency",
+        "--ocr-lanes",
         type=int,
         metavar="N",
-        help="同书 OCR 同时运行的本地识别进程数（1–4，默认 1；1=串行；大于 1 为实验性设置，仅在本机实测更快时使用）",
+        help="OCR 页面流水线 lane 数（1–2，默认 1；共享同一个模型进程，1=串行，2=检测与识别重叠，至少 6 GB 显存）",
     )
     parser.add_argument(
         "--model",
@@ -389,8 +389,8 @@ def main(argv: list[str] | None = None) -> int:
         config.ocr.ndlocr48_python = args.ndlocr48_python
     if args.ndlocr48_device:
         config.ocr.ndlocr48_device = args.ndlocr48_device
-    if args.ocr_concurrency is not None:
-        config.ocr.concurrency = args.ocr_concurrency
+    if args.ocr_lanes is not None:
+        config.ocr.lanes = args.ocr_lanes
     if args.strict:
         config.ocr.strict_gate = True
     if args.glossary:

@@ -41,7 +41,7 @@ API_KEY_OVERRIDE_ENV = "NOVEL_TRANSLATOR_API_KEY"
 MERGE_API_KEY_ENV = "NOVEL_TRANSLATOR_MERGE_API_KEY"
 DATA_DIR_ENV = "NOVEL_TRANSLATOR_DATA_DIR"
 MODEL_CACHE_ENV = "NOVEL_TRANSLATOR_MODEL_CACHE"
-CONFIG_SCHEMA_VERSION = 5
+CONFIG_SCHEMA_VERSION = 6
 # OCR keys retired in 2.0.0 (schema 4 -> 5).  The legacy NDLOCR-Lite 24px
 # recognizer and the PaddleOCR backend were removed from the product; schema 5
 # keeps only the ndlocr48 backend and quality/reporting thresholds.
@@ -64,10 +64,11 @@ DEFAULT_CONTEXT_PARAGRAPHS = 100
 DEFAULT_TRANSLATION_CONCURRENCY = 64
 DEFAULT_PARAGRAPH_MERGE_CONCURRENCY = 64
 MAX_CONCURRENCY = 256
-# OCR workers are full model processes (GPU memory is the limiting resource),
-# so the deliberate cap is much lower than the network-call concurrency caps.
-DEFAULT_OCR_CONCURRENCY = 1
-MAX_OCR_CONCURRENCY = 4
+# The OCR worker always shares one model instance and one CUDA cache.  Lanes
+# only control how many pages may be in flight; two is enough to overlap CPU
+# detection with GPU recognition without creating another model process.
+DEFAULT_OCR_LANES = 1
+MAX_OCR_LANES = 2
 
 try:  # Optional convenience: a local .env may provide DEEPSEEK_API_KEY.
     from dotenv import load_dotenv
@@ -124,7 +125,7 @@ class OcrConfig:
     backend: str = "ndlocr48"
     ndlocr48_python: str = ""
     ndlocr48_device: str = "auto"
-    concurrency: int = DEFAULT_OCR_CONCURRENCY
+    lanes: int = DEFAULT_OCR_LANES
     confidence_threshold: float = 0.82
     text_ratio_threshold: float = 0.65
     min_reference_chars: int = 260
@@ -376,9 +377,7 @@ class AppConfig:
         ocr.ndlocr48_device = str(ocr.ndlocr48_device or "").strip().lower()
         if ocr.ndlocr48_device not in {"auto", "cpu", "cuda"}:
             ocr.ndlocr48_device = "auto"
-        ocr.concurrency = min(
-            MAX_OCR_CONCURRENCY, max(1, int(ocr.concurrency))
-        )
+        ocr.lanes = min(MAX_OCR_LANES, max(1, int(ocr.lanes)))
         ocr.confidence_threshold = min(1.0, max(0.0, float(ocr.confidence_threshold)))
         ocr.text_ratio_threshold = min(1.0, max(0.05, float(ocr.text_ratio_threshold)))
         ocr.min_reference_chars = min(5000, max(20, int(ocr.min_reference_chars)))
@@ -755,6 +754,30 @@ def _migrate_config_data(data: Any, path: Path) -> tuple[dict[str, Any], bool]:
             for retired in RETIRED_OCR_FIELDS:
                 updated_ocr.pop(retired, None)
             updated_ocr["backend"] = "ndlocr48"
+            migrated["ocr"] = updated_ocr
+        migrated["schema_version"] = CONFIG_SCHEMA_VERSION
+        changed = True
+    if version < 6:
+        # 2.4.0 replaces independent full OCR workers with one shared-model
+        # process.  The old K was a worker count (1-4); the new setting is a
+        # bounded page-lane count (1-2).  Preserve 1/2 and clamp larger legacy
+        # values instead of failing on the retired key.  The original file is
+        # backed up by load_config before the rewritten schema-6 config lands.
+        ocr = migrated.get("ocr")
+        if isinstance(ocr, dict):
+            updated_ocr = dict(ocr)
+            legacy_lanes = updated_ocr.pop("concurrency", None)
+            if "lanes" not in updated_ocr and legacy_lanes is not None:
+                if isinstance(legacy_lanes, bool):
+                    lane_value = DEFAULT_OCR_LANES
+                else:
+                    try:
+                        lane_value = int(legacy_lanes)
+                    except (TypeError, ValueError):
+                        lane_value = DEFAULT_OCR_LANES
+                updated_ocr["lanes"] = min(
+                    MAX_OCR_LANES, max(1, lane_value)
+                )
             migrated["ocr"] = updated_ocr
         migrated["schema_version"] = CONFIG_SCHEMA_VERSION
         changed = True

@@ -7,7 +7,6 @@ import queue
 import re
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -394,45 +393,6 @@ def append_fatal_error_log(
             pass
 
 
-def _start_ocr_engines(factory: Callable[[], Any], count: int) -> list[Any]:
-    """Create ``count`` independent engines, then return them or close all.
-
-    Worker model loading is the slow part of OCR startup.  Starting the
-    persistent workers in parallel shortens that wall time; each engine is
-    still a separate process and is only ever called by one lane thread.
-    If any worker fails to start, every successfully started sibling is closed
-    and the first initialization error is raised.  A cancellation during
-    startup is propagated as ``PipelineCancelled``.
-    """
-
-    engines: list[Any] = []
-    errors: list[BaseException] = []
-    workers = max(1, int(count))
-    with ThreadPoolExecutor(
-        max_workers=workers, thread_name_prefix="jnt-ocr-init"
-    ) as executor:
-        futures = [executor.submit(factory) for _ in range(workers)]
-        for future in futures:
-            try:
-                engines.append(future.result())
-            except BaseException as exc:  # noqa: BLE001 - re-raised below
-                errors.append(exc)
-    if errors:
-        for engine in engines:
-            _close_ocr_engine(engine)
-        for exc in errors:
-            if isinstance(exc, PipelineCancelled):
-                raise exc
-        for exc in errors:
-            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-                raise exc
-        first = errors[0]
-        if isinstance(first, OcrEngineError):
-            raise first
-        raise OcrEngineError(str(first)) from first
-    return engines
-
-
 def _check_cancelled(stop_event: threading.Event | None) -> None:
     if stop_event is not None and stop_event.is_set():
         raise PipelineCancelled("任务已停止")
@@ -729,16 +689,17 @@ def run_pipeline(
         else [page for page in manifest["pages"] if page.get("ocr_status") == "pending"]
     )
     ocr_workers_used = 0
+    ocr_lanes_used = 0
     ocr_devices: list[str] = []
     if not pending:
         reporter.log("所有页面的 OCR 结果均已缓存")
     else:
         _check_cancelled(stop_event)
-        # One task, K persistent full OCR workers.  The calling thread is the
-        # only writer of manifest/raw/logs; each engine is used by exactly one
-        # lane thread and pages are handed out dynamically from one queue.
-        # K=1 keeps the historical serial path (still one worker process).
-        worker_count = max(1, min(int(config.ocr.concurrency), len(pending)))
+        # One task, one shared-model OCR worker.  Page lanes may call the
+        # thread-safe engine concurrently; the worker itself keeps one
+        # detector, one 48px model and one cache pool.  The calling thread is
+        # still the only writer of manifest/raw/logs and uses a dynamic queue.
+        lane_count = max(1, min(int(config.ocr.lanes), len(pending)))
         engine_factory = ocr_engine_factory
         if engine_factory is None:
             ndlocr48_python = resolve_ndlocr48_python(config.ocr.ndlocr48_python)
@@ -750,8 +711,8 @@ def run_pipeline(
                     "PyTorch 独立环境）。"
                 )
             reporter.log(
-                f"启动 {worker_count} 个本地 OCR 进程"
-                f"（设备 {config.ocr.ndlocr48_device}）"
+                f"启动 1 个共享 OCR 进程（页面 lane {lane_count}，"
+                f"设备 {config.ocr.ndlocr48_device}）"
             )
             reporter.detail(f"OCR 运行环境：{ndlocr48_python}")
             ndlocr48_timeout = max(600, int(config.api.timeout_seconds))
@@ -763,7 +724,7 @@ def run_pipeline(
                 on_log=reporter.log,
             )
         else:
-            reporter.log(f"启动 {worker_count} 个本地 OCR 进程")
+            reporter.log(f"启动 1 个共享 OCR 进程（页面 lane {lane_count}）")
 
         def create_engine() -> Any:
             try:
@@ -775,7 +736,7 @@ def run_pipeline(
             except Exception as exc:  # noqa: BLE001
                 raise OcrEngineError(str(exc)) from exc
 
-        engines = _start_ocr_engines(create_engine, worker_count)
+        engine = create_engine()
         pending_indices = [int(page["index"]) for page in pending]
         page_by_index = {int(page["index"]): page for page in pending}
         next_position = 0
@@ -800,8 +761,6 @@ def run_pipeline(
                 return value
 
         def start_lane(worker_index: int) -> None:
-            engine = engines[worker_index]
-
             def lane() -> None:
                 try:
                     while True:
@@ -822,7 +781,7 @@ def run_pipeline(
                             # Stop this lane after any page error.  The main
                             # thread decides: continue mode starts a fresh lane
                             # on the same engine, default mode aborts dispatch.
-                            # K=1 therefore keeps strict serial stop-on-error
+                            # lane 1 therefore keeps strict serial stop-on-error
                             # semantics without racing ahead to the next page.
                             results.put(("error", page_index, exc, worker_index))
                             return
@@ -842,38 +801,25 @@ def run_pipeline(
             error_records.append((page_index, exc))
 
         try:
-            devices = sorted(
-                {
-                    str(getattr(engine, "actual_device", "") or "")
-                    for engine in engines
-                    if str(getattr(engine, "actual_device", "") or "")
-                }
-            )
-            if len(devices) > 1:
+            actual_device = str(getattr(engine, "actual_device", "") or "")
+            devices = [actual_device] if actual_device else []
+            if lane_count > 1 and devices == ["cpu"]:
                 reporter.warn(
-                    "OCR 进程设备不一致：" + "、".join(devices)
-                    + "；页面耗时可能不均匀"
-                )
-            if worker_count > 1 and devices == ["cpu"]:
-                reporter.warn(
-                    "OCR 并发运行在 CPU 模式，可能因 CPU 争用而收益有限"
-                )
-            if worker_count > 1 and "cuda" in devices:
-                reporter.warn(
-                    "OCR 并发大于 1 为实验性设置：多个 worker 共用同一 GPU 时"
-                    "可能因争用而变慢；仅在本机实测更快时保留"
+                    "OCR 页面 lane 在 CPU 模式下运行，检测与识别会争用 CPU，"
+                    "收益可能有限"
                 )
             if devices:
                 reporter.log(
-                    f"OCR 进程就绪：{worker_count} 个（实际设备 "
+                    f"OCR 共享进程就绪：1 个进程、lane {lane_count}（实际设备 "
                     + "、".join(devices)
                     + "）"
                 )
-            ocr_workers_used = worker_count
+            ocr_workers_used = 1
+            ocr_lanes_used = lane_count
             ocr_devices = list(devices)
-            for worker_index in range(len(engines)):
+            for worker_index in range(lane_count):
                 start_lane(worker_index)
-            lanes_remaining = len(engines)
+            lanes_remaining = lane_count
             while lanes_remaining > 0:
                 if stop_event is not None and stop_event.is_set():
                     abort_dispatch.set()
@@ -1015,8 +961,8 @@ def run_pipeline(
                         + _sanitize_error_text(exc, (input_dir, output_dir))
                     )
                     # The lane exits after reporting any error.  Restart it on
-                    # the same still-healthy engine so the remaining pages keep
-                    # the configured worker count.
+                    # the same still-healthy shared engine so the remaining
+                    # pages keep the configured lane count.
                     start_lane(worker_index)
                     lanes_remaining += 1
                     continue
@@ -1027,10 +973,10 @@ def run_pipeline(
                     cancelled = PipelineCancelled("任务已停止")
         finally:
             abort_dispatch.set()
-            # Closing the engines first unblocks any lane still waiting in a
-            # worker response; joining then guarantees no lane outlives OCR.
-            for engine in engines:
-                _close_ocr_engine(engine)
+            # Closing the shared engine first unblocks every lane still
+            # waiting for a response; joining then guarantees no lane
+            # outlives OCR.
+            _close_ocr_engine(engine)
             for thread in threads:
                 thread.join(timeout=10.0)
 
@@ -1066,7 +1012,7 @@ def run_pipeline(
             safe_error = _sanitize_error_text(error, (input_dir, output_dir))
             if getattr(error, "engine_fatal", False):
                 raise OcrEngineError(
-                    f"OCR 进程故障，已停止全部 OCR 进程：{safe_error}"
+                    f"OCR 进程故障，已停止共享 OCR 进程：{safe_error}"
                 ) from error
             raise OcrEngineError(
                 f"第 {failed_index} 页 OCR 失败：{safe_error}"
@@ -1761,8 +1707,10 @@ def run_pipeline(
         },
         "ocr": {
             "continue_on_page_error": continue_on_page_error,
-            "concurrency": int(config.ocr.concurrency),
+            "lanes": int(config.ocr.lanes),
+            "lanes_used": ocr_lanes_used,
             "workers_used": ocr_workers_used,
+            "model_sharing": True,
             "devices": ocr_devices,
             "blocking_review_pages": blocking_pages,
             "length_review_pages": length_review_count,

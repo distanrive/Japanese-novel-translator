@@ -3,6 +3,48 @@
 All notable changes to Japanese Novel Translator are recorded here. The root
 [`version`](version) file remains the single version source.
 
+## 2.4.0 — 2027-01-02
+
+- **One shared-model OCR worker with page lanes.** Replaced the 2.3.0 pool of
+  independent full OCR worker processes with one persistent OCR process that
+  loads exactly one detector, one 48px recognizer, one CUDA context and one
+  PyTorch cache pool. Inside the worker, a detection/layout thread and a
+  recognition thread are connected by a bounded queue; the engine now routes
+  concurrent requests by id, so several page lanes can use the same model.
+  Recognition remains serial and the 48px inputs, `chunk_size=16`, `beams_k=5`,
+  `max_seq_length=255`, reading order, cache format and OCR signature are
+  unchanged.
+- **`ocr.lanes` replaces the old K worker setting.** New configuration key
+  `ocr.lanes` (default **1**, allowed **1–2**), CLI `--ocr-lanes`, Godot config
+  label “OCR 流水线 lane 数”, backend whitelist and sample config updated.
+  `lane=1` keeps one page at a time; `lane=2` allows two pages in flight so CPU
+  detection/preprocessing overlaps 48px recognition on the GPU. Schema 5
+  configurations are backed up and migrated to schema 6 by mapping the old
+  `ocr.concurrency` to lanes (1/2 preserved, 3/4 clamped to 2). Summary reports
+  now record `lanes`, `lanes_used`, `workers_used`, `model_sharing` and
+  `devices`; page-local failure, continue/restart, fatal worker error,
+  cancellation and idempotent close semantics were preserved for the shared
+  engine.
+- **Measured speed and memory.** On the same RTX 4060 8 GB machine and
+  fixed 84-page set (78 OCR pages), OCR phase time dropped from **184 s**
+  (lane=1) to **159 s** (lane=2), about **13.6% faster**, with 78/78
+  `ocr_raw` outputs identical and peak total GPU memory about 3.8 GB in both
+  runs. The full 207-image book (199 OCR pages) completed its OCR phase in
+  **398 s** (6m38s; total wall time about 401 s), versus the historical K=1
+  time of 465 s OCR / 468 s total (7m45s / 7m48s) — about **14.4% faster**
+  — and the former K=2 OCR time of 696 s; 199/199 OCR pages matched and peak
+  GPU memory was 4339 MiB. The old two-process/uncapped-K2 memory blow-up
+  was not observed. README/DEVELOPMENT
+  document the recommendation of at least 4 GB GPU memory for GPU OCR and at
+  least 6 GB for `lane=2`, plus the fact that gains depend on hardware and
+  desktop/remote-desktop memory use.
+- **Tests and validation.** Config/schema migration, CLI, Godot backend/GUI
+  contract, engine multi-request correlation, shared-engine pipeline lane
+  overlap/order/failure/cancel behavior, and the full offline suite were
+  updated and run. The prototype and integration benchmarks live under the
+  gitignored `experiments/` directory; the historical 2.3.0 independent-worker
+  experimental implementation is superseded by this release.
+
 ## 2.3.0 — 2027-01-02
 
 - **Same-book, page-level OCR concurrency.** Added `ocr.concurrency` (default
