@@ -108,11 +108,11 @@ def ocr48_status(config: AppConfig | None = None) -> dict[str, Any]:
     messages: list[str] = []
     if not env_ready:
         messages.append(
-            "未找到 NDLOCR+48px 运行环境；请点击“准备 OCR 模型”或运行 "
+            "未找到 NDLOCR+48px 运行环境；请在配置页点击“准备 OCR 环境与模型”或运行 "
             "python scripts/install_ndlocr48.py"
         )
     if env_ready and not models_ready:
-        messages.append("NDLOCR+48px 模型或上游代码尚未下载完整；请点击“准备 OCR 模型”。")
+        messages.append("NDLOCR+48px 模型或上游代码尚未下载完整；请在配置页点击“准备 OCR 环境与模型”。")
     if normalize_ocr48_device(cfg.ocr.ndlocr48_device) == "cuda" and not env_ready:
         messages.append("已指定 CUDA，但尚未创建包含 PyTorch 的独立运行环境。")
     return {

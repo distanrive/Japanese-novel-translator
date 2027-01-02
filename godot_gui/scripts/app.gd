@@ -17,8 +17,9 @@ const REQUIRED_GODOT_MINOR := 7
 var _stack: StackedContainer
 var _nav_buttons: Dictionary = {}
 var _pages: Dictionary = {}
-var _backend_label: Label
+var _backend_label: StatusText
 var _retry_button: Button
+var _restore_window_button: ActionButton
 
 
 func _ready() -> void:
@@ -127,7 +128,7 @@ func _build_sidebar() -> PanelContainer:
 		button.toggle_mode = true
 		button.button_group = group
 		button.alignment = HORIZONTAL_ALIGNMENT_LEFT
-		button.custom_minimum_size.y = 38
+		button.custom_minimum_size.y = ThemePalette.NAV_ITEM_H
 		button.focus_mode = Control.FOCUS_NONE
 		button.pressed.connect(_show_page.bind(str(item["key"])))
 		_nav_buttons[item["key"]] = button
@@ -138,9 +139,18 @@ func _build_sidebar() -> PanelContainer:
 	box.add_child(spacer)
 
 	box.add_child(HSeparator.new())
+	_restore_window_button = ActionButton.new(
+			"恢复窗口大小", ActionButton.Role.SECONDARY)
+	_restore_window_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_restore_window_button.tooltip_text = "把窗口恢复到默认大小；若当前已最大化，会先恢复为普通窗口。"
+	_restore_window_button.set_meta("window_restore_button", true)
+	_restore_window_button.pressed.connect(
+			func(): AppShell.restore_window_size())
+	box.add_child(_restore_window_button)
 	var scale_label := Label.new()
 	scale_label.text = "界面缩放"
 	scale_label.theme_type_variation = "Caption"
+	scale_label.set_meta("ui_scale_label", true)
 	box.add_child(scale_label)
 	box.add_child(UiScaleOption.new())
 
@@ -156,11 +166,11 @@ func _build_sidebar() -> PanelContainer:
 
 func _build_status_bar() -> PanelContainer:
 	var panel := PanelContainer.new()
-	panel.custom_minimum_size.y = 30.0
+	panel.custom_minimum_size.y = ThemePalette.STATUS_BAR_H
 	panel.clip_contents = true
 
 	var box := HBoxContainer.new()
-	box.add_theme_constant_override("separation", 10)
+	box.add_theme_constant_override("separation", ThemePalette.STATUS_BAR_GAP)
 	panel.add_child(box)
 
 	var caption := Label.new()
@@ -168,8 +178,7 @@ func _build_status_bar() -> PanelContainer:
 	caption.theme_type_variation = "Caption"
 	box.add_child(caption)
 
-	_backend_label = Label.new()
-	_backend_label.theme_type_variation = "StatusIdle"
+	_backend_label = StatusText.new(false)
 	_backend_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_backend_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_backend_label.autowrap_mode = TextServer.AUTOWRAP_OFF
@@ -177,9 +186,7 @@ func _build_status_bar() -> PanelContainer:
 	_backend_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	box.add_child(_backend_label)
 
-	_retry_button = Button.new()
-	_retry_button.text = "启动后端"
-	_retry_button.theme_type_variation = "GhostButton"
+	_retry_button = ActionButton.new("启动后端", ActionButton.Role.TERTIARY)
 	_retry_button.visible = false
 	_retry_button.pressed.connect(func(): BackendLauncher.ensure_running(true))
 	box.add_child(_retry_button)
@@ -222,16 +229,7 @@ func _on_disconnected() -> void:
 
 
 func _refresh_backend_label(text: String, level: String) -> void:
-	_backend_label.text = text
-	match level:
-		"ok":
-			_backend_label.theme_type_variation = "StatusOk"
-		"warn":
-			_backend_label.theme_type_variation = "StatusWarn"
-		"error":
-			_backend_label.theme_type_variation = "StatusError"
-		_:
-			_backend_label.theme_type_variation = "StatusIdle"
+	_backend_label.set_status(text, level)
 
 
 func _read_version() -> String:

@@ -1563,7 +1563,7 @@ class Session:
         elif cmd in ("model_status", "model_prepare"):
             if cmd == "model_prepare" and self.jobs.has_active_jobs():
                 raise CommandError(
-                    "有任务正在运行，请等待完成或先停止后再准备 OCR 模型。",
+                    "有任务正在运行，请等待完成或先停止后再准备 OCR 环境与模型。",
                     kind="busy",
                 )
             config = _load_config_checked()

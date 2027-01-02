@@ -3,15 +3,15 @@ extends ColumnTable
 ## 树状表格（可展开的层级数据 + 可拖拽调列宽）。
 ##
 ## 为什么不直接用 Godot 的 `Tree`：`Tree` **不支持拖拽调列宽**
-## （`get_column_width()` 只读），而工控界面里列宽随数据长短变化是刚需；
+## （`get_column_width()` 只读），而列表里列宽随数据长短变化是刚需；
 ## 另外自绘能让配色/行高完全走本项目的主题令牌。列宽机制直接继承自 `ColumnTable`，
-## 与 `DataTable` 共用同一套拖拽实现。
+## 复用 `ColumnTable` 的拖拽与列宽实现。
 ##
 ## 用法：
 ##   var t := TreeTable.new()
-##   t.set_columns(["设备 / 通道", "状态", "数值"], [220.0, 90.0, 90.0])
+##   t.set_columns(["文件夹", "状态", "进度"], [220.0, 90.0, 90.0])
 ##   var dev := t.create_item()
-##   dev.set_cells(["设备 A", "在线", "—"]).set_expanded(true)
+##   item.set_cells(["book A", "已完成", "100%"]).set_expanded(true)
 ##   var ch := t.create_item(dev)
 ##   ch.set_cells(["  └ 通道 1", "正常", "10.0 V"])
 ##   t.item_selected.connect(func(it): print(it.get_cells()))

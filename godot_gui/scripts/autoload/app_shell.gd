@@ -56,7 +56,7 @@ func _ready() -> void:
 	win.size_changed.connect(_on_window_changed)
 	win.close_requested.connect(_flush_now)
 	set_process(true)
-	# 打一行出来：「界面怎么这么大/这么小」在工控机上是最常被问的问题，
+	# 打一行出来：「界面怎么这么大/这么小」在高 DPI 桌面环境中是最常被问的问题，
 	# 有这行就能立刻区分是系统 DPI、配置文件还是命令行参数导致的。
 	print("[AppShell] 界面缩放 %.2f×（来源：%s），窗口 %d×%d，最小 %s" % [
 		_effective_scale(), source, win.size.x, win.size.y, str(win.min_size)])
@@ -96,6 +96,30 @@ func set_ui_scale(scale: float) -> void:
 	# 用户自己在界面里选过了，这次选择就是「要记住的」—— 覆盖掉命令行的临时性
 	_scale_from_cli = false
 	_apply_scale()
+	_flush_now()
+
+
+## 默认窗口大小：取项目设置中的初始窗口尺寸，并遵守当前界面缩放对应的最小窗口尺寸。
+func get_default_window_size() -> Vector2i:
+	var width := int(ProjectSettings.get_setting(
+			"display/window/size/viewport_width", int(ThemePalette.WINDOW_MIN_W)))
+	var height := int(ProjectSettings.get_setting(
+			"display/window/size/viewport_height", int(ThemePalette.WINDOW_MIN_H)))
+	var win := get_window()
+	if win != null:
+		width = maxi(width, win.min_size.x)
+		height = maxi(height, win.min_size.y)
+	return Vector2i(maxi(width, 1), maxi(height, 1))
+
+
+## 把窗口恢复为默认大小；若当前最大化/全屏，则先恢复普通窗口。
+func restore_window_size() -> void:
+	var win := get_window()
+	if win == null:
+		return
+	if win.mode != Window.MODE_WINDOWED:
+		win.mode = Window.MODE_WINDOWED
+	win.size = get_default_window_size()
 	_flush_now()
 
 

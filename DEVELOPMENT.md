@@ -134,7 +134,7 @@ reporter.progress(phase, current, total, message)
 - 后端把 worker 的 `progress` 事件按阶段换算为任务总进度（`_phase_percent`，列表百分比不变），并在 `job_progress` 中广播 `phase`、`percent`、`phase_percent`、`message`。`phase_percent` 是该阶段 `current/total` 的 0–100，独立于总进度。
 - 工作页的“进度”列继续显示总百分比与 tooltip；日志区上方只有 3 条阶段进度条：OCR、翻译、合并。当前阶段使用 `phase_percent`，先前阶段标记为完成，后续阶段置空；准备、整理、术语表、导出阶段不显示进度条。段落合并使用独立的 `merge` 阶段和合并进度条（总进度映射仍保持 94%），不会刷新翻译进度条。
 - 三个阶段进度按文件夹独立保存在 `_files[path].stage_state`。选中表格行时（`TreeTable.item_selected`）阶段条只渲染该文件夹的进度；其他文件夹的更新只写各自的 `stage_state`。未选中任何行时跟随最近一次阶段更新；取消选中会回到该视图。切换选中行会显示该行此前累计的进度。
-- 任务成功时只把本次实际进入过的长阶段标记完成（例如仅解析时翻译/合并保持“未运行”）；取消/失败会重置该任务的阶段进度，重新排队会重置该任务。连接断开只重置当时仍在进行中的任务，已完成的选中任务保留其最终进度。其他界面改版（主题、配色、配置页分栏等）不在本轮范围内。
+- 任务成功时只把本次实际进入过的长阶段标记完成（例如仅解析时翻译/合并保持“未运行”）；取消/失败会重置该任务的阶段进度，重新排队会重置该任务。连接断开只重置当时仍在进行中的任务，已完成的选中任务保留其最终进度。
 
 ## 5. 翻译、提示词与校验
 
@@ -379,8 +379,9 @@ reporter.progress(phase, current, total, message)
 ## 10. Godot UI 与后端协议
 
 - 工作页：拖放/添加文件夹 → TreeTable 队列 → 批量操作与运行选项 → 阶段进度条 + 日志。表格支持整行悬停/选中与行内动作；后端默认按 OCR 整理完成接续：一本书完成 OCR/文本整理后，下一本开始 OCR，前一本继续后续流程。三个阶段进度条按文件夹分别保存，选中某行时显示该文件夹的进度，未选中时跟随最近更新的任务；队列表格按书显示状态和总进度。
-- 配置页：五张卡片（API、文件名过滤词库、OCR、翻译、段落合并），固定底部保存栏。`scripts/ui/config_layout_column.gd` 约束居中列与滚动条槽；`tests/godot_config_layout_probe.gd` 是离线几何探针（当前预期 5 个数值网格）。修改布局后应重跑 `tests.test_godot_ui`。
-- 关于页：显示后端环境、OCR 版本/校验状态，并提供准备 OCR 环境的入口；环境探测异步加载。
+- 三页共用 `PageFrame`（`scripts/ui/page_frame.gd`）：16 px 页边距、12 px 滚动条槽、等宽内容列，内容最小宽 784 px（最小窗口 1024×640）；配置页 OCR 环境状态与准备按钮在 OCR 设置卡片内。共享组件包括 `SettingRow`、`FormGrid`、`ActionButton`、`StatusText`、`ActionButtonGrid`：表单字段通过 `FormGrid` 的弹性 12 栏网格排列，**标签与控件同一行**，一个字段（标签+控件）作为整体按最小内容宽度占用栏位；当前栏宽不足时按该字段实际最小宽度增大跨度（6/12→9/12 只是可能结果之一，不是固定规则），仍然放不下才换到下一行。偶数个字段若流式排布只剩一个末尾孤项，会尝试改成更均衡的分组（例如 3+1 → 2+2）。操作按钮仍按可用宽度选 2/3/4/6 个/行，但按钮自身不再被拉伸。`ThemeFactory`/`ThemePalette` 不再包含已删除的 8 个控件类型或图表/色标/伪彩图令牌。
+- 配置页：五张卡片（API、文件名过滤词库、OCR、翻译、段落合并），固定底部保存栏。API 供应商/协议共用一行，`api.base_url` 不再显示为手动输入框（标准供应商地址按目录自动提供，保存时仍写入配置）；API Key 输入框、保存密钥、清除已保存密钥在同一行紧邻排列（按钮不占 12 栏网格）；OCR 刷新环境信息/准备 OCR 环境与模型同样在同一行紧邻左对齐、不使用按钮网格；模型、思考强度、获取模型、测试连接在目标宽度下一行，并有窄宽度自动换行；API 六个参数为 4+2 行；翻译数值参数为 单块最大字符 / 单块最大段落 / 上下文段落数 / 翻译并发数 一行；文件名过滤保持原布局；复选框只按图标与文字宽度响应点击。底栏常驻“有未保存的修改/所有修改已保存”状态（含未保存的 API Key 输入）。`tests/godot_config_layout_probe.gd` 是离线几何/状态探针（当前 11 个 `FormGrid`、125% 与 150% 缩放、最小窗口、标签/控件同行、字段按需扩栏/换行、偶数项末尾孤项均衡、Key/OCR 按钮紧邻排列、脏状态、复选框可点击宽度）。关于页只读展示项目、流程、后端环境与 OCR 版本/校验状态，不提供按钮；环境探测在可见时异步刷新。`tests/godot_gui_pages_probe.gd` 覆盖三页等宽、按钮网格（含 2/3/4/6 档）和 OCR 环境状态。修改布局后应重跑 `tests.test_godot_ui`。
+- 侧栏底部“界面缩放”上方提供“恢复窗口大小”按钮；`AppShell.get_default_window_size()` 取项目设置的默认 1600×1200 并受当前 `Window.min_size` 限制，`AppShell.restore_window_size()` 解除最大化/全屏、恢复尺寸并写入 `user://config.cfg`。`tests/godot_gui_pages_probe.gd` 同时检查按钮文案/位置与点击后窗口恢复。
 - 通信：`scripts/autoload/net_client.gd` ↔ `godot_gui/backend/main.py`，JSON 命令与事件。认证使用每次运行生成的 256-bit 令牌：后端发 `auth_challenge`，前端回 nonce 与 HMAC 证明；令牌/nonce/proof 不进入命令行、配置、日志或 URL。后端监听 `127.0.0.1`，`--dev-no-auth` 仅供显式本地调试。
 - 后端配置白名单 `_CONFIG_SCHEMA` 包含 `ocr.lanes`；`config_set` 只更新前端提交的字段。API Key 有独立命令并只以密文回传状态。
 - 作业：每次 `job_start` 冻结一份不含密文的配置快照；后端为任务启动 `novel_translator.godot_worker`，worker 以 `EVENT_PREFIX` JSON 行输出 log/progress/ocr_organized/error/result 事件。`ocr_organized` 是书间接续信号，不直接广播给前端；其余事件仍按 `path` 归属到对应书本。日志级别由 pipeline 传出的真实 INFO/WARN/ERROR 决定；DEBUG 与明细日志不发送给 GUI。

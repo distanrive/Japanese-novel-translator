@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import unittest
 from pathlib import Path
 
@@ -126,7 +127,7 @@ class GodotGuiContractTests(unittest.TestCase):
             "保留日志份数",
             "提取术语候选（待审）",
             "自动生成术语表（解析后、翻译前）",
-            "思考模式",
+            "思考强度",
             "段落合并（可选）",
             "启用模型段落合并",
             "第二模型",
@@ -134,8 +135,13 @@ class GodotGuiContractTests(unittest.TestCase):
             "备份并恢复默认配置",
         ):
             self.assertIn(label, config)
-        for label in ("准备 OCR 模型", "OCR 模型"):
-            self.assertIn(label, about)
+        for label in ("准备 OCR 环境与模型", "刷新环境信息", "OCR 环境"):
+            self.assertIn(label, config)
+        self.assertIn("OcrEnvironmentFormat.summary", config)
+        self.assertNotIn("ActionButton.new", about)
+        self.assertNotIn("Button.new", about)
+        self.assertNotIn("CMD_MODEL_PREPARE", about)
+        self.assertNotIn("_model_request_id", about)
         self.assertIn("folders_added", (GODOT / "scripts" / "ui" / "folder_drop_zone.gd").read_text(encoding="utf-8"))
         self.assertIn("_stage_bars", work)
         self.assertNotIn("_progress_bar", work)
@@ -153,8 +159,43 @@ class GodotGuiContractTests(unittest.TestCase):
         self.assertIn('"deepseek-v4-pro": 400', config)
         self.assertIn('"deepseek-flash": 2000', config)
         self.assertNotIn('"ocr.concurrency"', config)
+        self.assertNotIn("API 地址", config)
+        self.assertNotIn("var _base_url_edit", config)
+        self.assertIsNone(
+            re.search(r"(?<![A-Za-z0-9_])_base_url_edit(?![A-Za-z0-9_])", config)
+        )
+        self.assertIn('"base_url": _api_base_url', config)
+        self.assertIn("FormGrid.new()", config)
+        self.assertIn("_add_form_field(access_grid, \"API 供应商\"", config)
+        self.assertIn("_add_form_field(access_grid, \"API 协议\"", config)
+        self.assertIn("_models_button = ActionButton.new(\"获取模型\"", config)
+        self.assertIn("_test_button = ActionButton.new(\"测试连接\"", config)
+        self.assertIn("_key_actions_row = HBoxContainer.new()", config)
+        self.assertIn("_ocr_actions_row = HBoxContainer.new()", config)
+        self.assertIn("_add_form_field(key_grid, \"API Key\", _key_actions_row", config)
+        self.assertIn("_key_actions_row.add_child(_key_save_button)", config)
+        self.assertIn("_key_actions_row.add_child(_key_clear_button)", config)
+        self.assertIn("_ocr_actions_row.add_child(_refresh_ocr_button)", config)
+        self.assertIn("_ocr_actions_row.add_child(_prepare_ocr_button)", config)
+        self.assertNotIn("_key_actions_grid", config)
+        self.assertNotIn("_ocr_actions_grid", config)
+        self.assertIn("_add_form_field(model_grid, \"思考强度\"", config)
+        self.assertIn("_add_metric_field(params_grid, \"重试次数\"", config)
+        self.assertIn("_add_metric_field(numeric_grid, \"上下文段落数\"", config)
+        self.assertIn("_add_metric_field(numeric_grid, \"翻译并发数\"", config)
+        self.assertLess(
+            config.index('_add_metric_field(numeric_grid, "上下文段落数"'),
+            config.index('_add_metric_field(numeric_grid, "翻译并发数"'),
+        )
+        self.assertIn("_dirty_label", config)
+        self.assertIn("_wire_dirty_tracking()", config)
+        self.assertIn("有未保存的修改", config)
+        self.assertIn("check.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN", config)
+        self.assertIn("_env_request_id = int(NetClient.send_command", config)
+        self.assertIn("_model_request_id = int(NetClient.send_command", config)
         self.assertIn("_env_request_id = NetClient.send_command", about)
-        self.assertIn("_model_request_id = NetClient.send_command", about)
+        self.assertIn("MSG_ENV_INFO", config)
+        self.assertIn("CMD_MODEL_PREPARE", config)
         self.assertIn('int(msg.get("id", 0)) != _env_request_id', about)
 
     def test_godot_project_wiring(self) -> None:
@@ -168,6 +209,20 @@ class GodotGuiContractTests(unittest.TestCase):
         self.assertTrue((GODOT / "scripts" / "pages" / "work_page.gd").is_file())
         self.assertTrue((GODOT / "scripts" / "pages" / "config_page.gd").is_file())
         self.assertTrue((GODOT / "scripts" / "pages" / "about_page.gd").is_file())
+        app = (GODOT / "scripts" / "app.gd").read_text(encoding="utf-8")
+        shell = (GODOT / "scripts" / "autoload" / "app_shell.gd").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("恢复窗口大小", app)
+        self.assertIn("window_restore_button", app)
+        self.assertLess(
+            app.index("恢复窗口大小"),
+            app.index('scale_label.text = "界面缩放"'),
+        )
+        self.assertIn("AppShell.restore_window_size()", app)
+        self.assertIn("func restore_window_size()", shell)
+        self.assertIn("func get_default_window_size()", shell)
+        self.assertIn("display/window/size/viewport_width", shell)
 
     def test_frontend_backend_command_names_match(self) -> None:
         proto = (GODOT / "scripts" / "jnt_proto.gd").read_text(encoding="utf-8")
@@ -285,16 +340,21 @@ class GodotGuiContractTests(unittest.TestCase):
         scroll_pos = build_ui.index("var scroll := ScrollContainer.new()")
         footer_pos = build_ui.index("var footer := PanelContainer.new()")
         groups_pos = build_ui.index("root.add_child(_build_paragraph_merge_group())")
-        save_pos = build_ui.index('_save_button.text = "保存配置"')
+        save_pos = build_ui.index('"保存配置", ActionButton.Role.PRIMARY')
         self.assertLess(scroll_pos, groups_pos)
         self.assertLess(groups_pos, footer_pos)
         self.assertLess(footer_pos, save_pos)
         self.assertIn("scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL", build_ui)
-        self.assertIn("page.add_child(scroll)", build_ui)
-        self.assertIn("page.add_child(footer)", build_ui)
-        self.assertIn("footer_box.add_child(row)", build_ui)
-        self.assertIn("footer_box.add_child(_status)", build_ui)
-        self.assertNotIn("root.add_child(row)", build_ui)
+        self.assertIn("add_child(scroll)", build_ui)
+        self.assertNotIn("page.add_child(scroll)", build_ui)
+        self.assertIn("add_child(footer)", build_ui)
+        self.assertNotIn("page.add_child(footer)", build_ui)
+        self.assertIn("footer.add_child(_footer_actions_grid)", build_ui)
+        self.assertIn("footer_status.set_meta(\"grid_leading\", true)", build_ui)
+        self.assertIn("footer_status.add_child(_dirty_label)", build_ui)
+        self.assertIn("footer_status.add_child(_status)", build_ui)
+        self.assertNotIn("_footer_actions_grid.add_child(_status)", build_ui)
+        self.assertNotIn("root.add_child(_footer_actions_grid)", build_ui)
         self.assertNotIn("root.add_child(_status)", build_ui)
 
     def test_deepseek_only_config_and_auto_glossary_controls(self) -> None:
@@ -310,7 +370,7 @@ class GodotGuiContractTests(unittest.TestCase):
         self.assertIn('"enabled": _generate_glossary_check.button_pressed', config)
         self.assertIn('_provider_combo.disabled = true', config)
         self.assertIn('_protocol_combo.disabled = true', config)
-        self.assertIn("暂停对除 DeepSeek 外模型的支持", config)
+        self.assertIn("当前仅使用 DeepSeek 官方 API", config)
         proto = (GODOT / "scripts" / "jnt_proto.gd").read_text(encoding="utf-8")
         self.assertIn('const STATUS_GLOSSARY := "glossary"', proto)
         self.assertIn('STATUS_GLOSSARY: "生成术语表"', proto)
@@ -326,6 +386,79 @@ class GodotGuiContractTests(unittest.TestCase):
         self.assertNotIn("多 API", project)
         self.assertIn("DeepSeek 翻译", project)
         self.assertIn("DeepSeek 翻译", about)
+
+    def test_theme_cleanup_and_shared_page_components(self) -> None:
+        theme_factory = (GODOT / "scripts" / "theme" / "theme_factory.gd").read_text(
+            encoding="utf-8"
+        )
+        palette = (GODOT / "scripts" / "theme" / "theme_palette.gd").read_text(
+            encoding="utf-8"
+        )
+        dead_types = (
+            "TrendChart",
+            "Switch",
+            "LongPressButton",
+            "DataTable",
+            "CircularProgressBar",
+            "MultiTrendChart",
+            "PartitionIndicator",
+            "IntensityMap",
+        )
+        for name in dead_types:
+            self.assertNotIn(name, theme_factory)
+            self.assertNotIn(name, palette)
+        for prefix in ("CHART_", "CMAP_", "IMAP_"):
+            self.assertNotIn(prefix, theme_factory)
+            self.assertNotIn(prefix, palette)
+        self.assertIsNone(re.search(r"\bColor\(\s*\d", theme_factory))
+        self.assertFalse((GODOT / "scripts" / "ui" / "config_layout_column.gd").exists())
+
+        for filename in (
+            "page_frame.gd",
+            "setting_row.gd",
+            "action_button.gd",
+            "action_button_grid.gd",
+            "form_grid.gd",
+            "status_text.gd",
+        ):
+            self.assertTrue((GODOT / "scripts" / "ui" / filename).is_file())
+
+        for page_file in ("work_page.gd", "config_page.gd", "about_page.gd"):
+            text = (GODOT / "scripts" / "pages" / page_file).read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("extends PageFrame", text)
+            self.assertNotIn("Color(", text)
+            self.assertNotIn("add_theme_font_size_override", text)
+            self.assertIsNone(re.search(r"custom_minimum_size\s*=\s*Vector2\(\s*\d", text))
+            self.assertIsNone(
+                re.search(r'add_theme_constant_override\([^,]+,\s*\d', text)
+            )
+            for literal in ('"AccentButton"', '"GhostButton"', '"SuccessButton"', '"DangerButton"'):
+                self.assertNotIn(literal, text)
+
+        config = (GODOT / "scripts" / "pages" / "config_page.gd").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("ActionButtonGrid.new()", config)
+        self.assertIn("SettingRow.new(", config)
+        self.assertIn("SettingRow.Layout.INLINE", config)
+        self.assertIn("FormGrid.new()", config)
+        self.assertIn("StatusText.new(", config)
+        setting_row = (GODOT / "scripts" / "ui" / "setting_row.gd").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("extends HBoxContainer", setting_row)
+        self.assertNotIn("STACKED", setting_row)
+        form_grid = (GODOT / "scripts" / "ui" / "form_grid.gd").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("_effective_span", form_grid)
+        self.assertIn("minimum_width", form_grid)
+        work = (GODOT / "scripts" / "pages" / "work_page.gd").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("ActionButton.new(", work)
 
 
 if __name__ == "__main__":

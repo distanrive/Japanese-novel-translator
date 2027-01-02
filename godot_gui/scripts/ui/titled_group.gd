@@ -34,5 +34,5 @@ func _init() -> void:
 	vb.add_child(_title_label)
 
 	_content = VBoxContainer.new()
-	_content.add_theme_constant_override("separation", 6)
+	_content.add_theme_constant_override("separation", ThemePalette.SEP_SMALL)
 	vb.add_child(_content)

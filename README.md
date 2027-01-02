@@ -11,6 +11,12 @@
 
 > 使用前请阅读 [版权与使用责任声明](#版权与使用责任声明) 与 [`COPYRIGHT.md`](COPYRIGHT.md)。项目按 GPL-3.0-or-later 发布。
 
+## 界面预览
+
+| 工作页 | 配置页 |
+| :---: | :---: |
+| ![工作页界面](assets/gui-work.png) | ![配置页界面](assets/gui-config.png) |
+
 ## 主要能力
 
 - **本地 OCR**：NDLOCR-Lite 检测/版面/读序 + 48px 行识别，不调用收费 OCR API。一个共享 OCR 进程只加载一套模型和显存缓存；`ocr.lanes`（默认 `1`，允许 `1–2`）控制页面流水线深度。`lane=2` 让一页的检测/预处理与另一页的 48px 识别重叠，本机实测 OCR 阶段缩短约 **14%**。GPU OCR 推荐至少 4 GB 显存，`lane=2` 要求至少 6 GB 显存。
@@ -46,12 +52,14 @@ python scripts\install_ndlocr48.py --device auto
 ### 桌面界面
 
 1. 双击 [`run_gui.bat`](run_gui.bat)。它用 Godot 4.7.2 打开 `godot_gui/`，前端会自动拉起本地 Python 后端（`127.0.0.1:8765`）。如果找不到 Python，可设置环境变量 `NOVEL_TRANSLATOR_PYTHON`；如果 Godot 不在默认位置，可设置 `GODOT_EXE` 或 `GODOT_CONSOLE_EXE`。
-2. 打开“关于”页，确认 OCR 环境/模型状态；缺失时可点“准备 OCR 模型”。
+2. 打开“配置”页，查看 OCR 环境/模型状态；缺失时可点“准备 OCR 环境与模型”。
 3. 打开“配置”页，填写 DeepSeek API Key 并保存（也可以使用环境变量 `DEEPSEEK_API_KEY`）。点“测试连接”只发送最小请求，不启动作业。
 4. 在“工作”页拖入整本扫描图文件夹，或点“添加文件夹…”。每个文件夹的第一层应直接包含扫描图。
 5. 选择运行选项后点“开始”或“全部开始”。多书接续默认开启，无需开关：一本书完成 OCR 与文本清理后，下一本自动开始 OCR，前一本继续后续流程。日志区上方只显示 OCR、翻译、合并三条阶段进度条（准备、整理、术语表、导出阶段不显示进度条）；选中某个文件夹时显示该文件夹的进度，未选中时跟随最近更新的任务，其他文件夹的更新不会让进度条跳动。队列表格按书显示各自状态与任务总进度。日志区只显示阶段、真正的警告/错误和结果。
 
-“配置”页管理 API、文件名过滤词库、OCR 流水线 lane 数、翻译和段落合并；OCR 的阈值类字段与“严格质量检查”请通过配置文件或 CLI 设置，当前界面不提供这些开关。
+“配置”页管理 API、文件名过滤词库、OCR 流水线 lane 数与环境准备、翻译和段落合并；标签和输入框/选择框保持同一行，字段按内容最小宽度放入弹性 12 栏网格，随窗口宽度和界面缩放按需扩栏或换行，并尽量保持行分布均衡。API Key 输入框与“保存密钥/清除已保存密钥”同一行紧邻排列，OCR 的“刷新环境信息/准备 OCR 环境与模型”同样同一行紧邻左对齐。API 供应商的标准接口地址自动提供，不需要手动填写；修改尚未保存时，底部固定区域会显示“有未保存的修改”。“关于”页只读展示项目、流程与后端环境信息；OCR 的阈值类字段与“严格质量检查”请通过配置文件或 CLI 设置，当前界面不提供这些开关。
+
+侧栏“界面缩放”上方的“恢复窗口大小”按钮会把窗口恢复到项目默认大小（1600×1200）；若当前已最大化，会先恢复为普通窗口，并遵守当前界面缩放下的最小窗口尺寸。
 
 ### 命令行
 
@@ -204,7 +212,7 @@ mybook_output/
 更多排障定位：
 
 - 缺少 API Key：GUI“配置”页保存，或 CLI 设置 `DEEPSEEK_API_KEY`；只解析不需要 Key。
-- OCR 环境缺失：运行 `python scripts\install_ndlocr48.py --device auto`，或“关于”页点“准备 OCR 模型”。
+- OCR 环境缺失：运行 `python scripts\install_ndlocr48.py --device auto`，或“配置”页点“准备 OCR 环境与模型”。
 - 失败页：查看 `work/reports/failed_pages.csv`；“失败页跳过并继续”只跳过 OCR 单页错误，不跳过翻译 API 错误。下一次正常运行会再次尝试可重试的 OCR 失败页。
 - OCR `lane=2` 导致变慢/OOM：把 `ocr.lanes` 调回 `1`，并确认 GPU 显存满足至少 4 GB（lane=2 至少 6 GB）；仍有问题查看 `run_detail.log` 与 `work/reports/ocr_quality.md`。
 - 翻译/合并异常或截断：查看 `run.log`、`work/reports/translation_audit.*` 与 `work/reports/paragraph_merge.json`；失败批会在报告中列出。

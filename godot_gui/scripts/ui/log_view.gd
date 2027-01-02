@@ -13,7 +13,7 @@ extends PanelContainer
 ##   var log := LogView.new()
 ##   log.custom_minimum_size = Vector2(0, 160)
 ##   add_child(log)
-##   log.append("设备已连接", "ok")
+##   log.append("后端已连接", "ok")
 ##   log.append("温度读数 41.8 ℃ 超限", "warn", "通道 2")   # 第三参是来源标签
 ##   log.clear()
 ##
@@ -67,7 +67,7 @@ func _init() -> void:
 # ---------------------------------------------------------------- 对外接口
 
 ## 追加一行。`level` 取 `info` / `ok` / `warn` / `error` / `debug` / `system`
-## （未知值按 `info` 处理）；`source` 是可选来源标签（设备名 / 通道名 / 文件名），
+## （未知值按 `info` 处理）；`source` 是可选来源标签（模块名 / 文件夹名），
 ## 会加粗显示在最前面。
 func append(text: String, level := "info", source := "") -> void:
 	if _log == null:

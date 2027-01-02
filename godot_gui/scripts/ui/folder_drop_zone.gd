@@ -44,7 +44,7 @@ func _init() -> void:
 
 	var box := VBoxContainer.new()
 	box.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	box.add_theme_constant_override("separation", 6)
+	box.add_theme_constant_override("separation", ThemePalette.SEP_SMALL)
 	center.add_child(box)
 
 	_hint = Label.new()
@@ -57,9 +57,7 @@ func _init() -> void:
 	var row := CenterContainer.new()
 	row.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	box.add_child(row)
-	_button = Button.new()
-	_button.text = button_text
-	_button.theme_type_variation = "AccentButton"
+	_button = ActionButton.new(button_text, ActionButton.Role.PRIMARY)
 	_button.tooltip_text = "选择第一层直接包含扫描图的文件夹"
 	_button.pressed.connect(_pick_folder)
 	row.add_child(_button)

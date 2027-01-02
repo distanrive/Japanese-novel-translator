@@ -1,13 +1,13 @@
 class_name ColumnTable
 extends Control
-## 可拖拽调列宽的表格基类 —— `DataTable`（平表）与 `TreeTable`（树表）共用。
+## 可拖拽调列宽的表格基类 —— 当前由 `TreeTable` 继承。
 ##
 ## 为什么自己写：Godot 的 `Tree` **不支持拖拽调列宽**（`get_column_width()` 只读），
 ## 所以本项目的表格一律 `_draw()` 自绘。而「列宽拖拽」这段逻辑跟表里放什么数据无关，
 ## 于是抽到基类里：子类只需要实现 `_draw()`。
 ##
 ## 子类要做三件事：
-##   1. 覆写 `_theme_type()` 返回自己的主题类型名（`&"DataTable"` / `&"TreeTable"`）；
+##   1. 覆写 `_theme_type()` 返回自己的主题类型名（例如 `&"TreeTable"`）；
 ##   2. 覆写 `_draw()`，用 `_col_w()` / `_sep_x()` / `_theme_color()` 画内容；
 ##   3. 覆写 `get_required_height()` 报告内容需要的高度（基类默认只有表头高），
 ##      并覆写 `_layout_rows()` / `_all_row_uids()` —— 单元格按钮靠它们定位（见下）。

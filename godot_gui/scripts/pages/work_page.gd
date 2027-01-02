@@ -1,5 +1,5 @@
 class_name WorkPage
-extends MarginContainer
+extends PageFrame
 ## 工作页：加入整本扫描图文件夹 -> 按 OCR 整理完成接续 -> 看进度与日志。
 ##
 ## 输入单位固定为文件夹（见 FolderDropZone）。每个文件夹作为一整本处理，
@@ -59,12 +59,14 @@ func _ready() -> void:
 
 func _build_ui() -> void:
 	var root := VBoxContainer.new()
+	root.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	root.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	root.add_theme_constant_override("separation", ThemePalette.SEP_BOX)
 	add_child(root)
 
 	# ---- 输入：只接受文件夹 ----
 	_drop = FolderDropZone.new()
-	_drop.custom_minimum_size.y = 132.0
+	_drop.custom_minimum_size.y = ThemePalette.WORK_DROP_H
 	_drop.folders_added.connect(_on_folders_added)
 	root.add_child(_drop)
 
@@ -86,7 +88,7 @@ func _build_ui() -> void:
 	var scroll := ScrollContainer.new()
 	scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	scroll.size_flags_stretch_ratio = 1.5
+	scroll.size_flags_stretch_ratio = ThemePalette.WORK_TABLE_RATIO
 	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO
 	root.add_child(scroll)
@@ -94,20 +96,25 @@ func _build_ui() -> void:
 	_table = TreeTable.new()
 	_table.set_columns(
 		PackedStringArray(["文件夹", "状态", "进度", "操作"]),
-		PackedFloat32Array([0.0, 112.0, 80.0, 248.0]))
+		PackedFloat32Array([
+			0.0,
+			ThemePalette.WORK_TABLE_COL_STATUS,
+			ThemePalette.WORK_TABLE_COL_PROGRESS,
+			ThemePalette.WORK_TABLE_COL_ACTION,
+		]))
 	_table.set_flex_column(COL_NAME)
-	_table.set_min_width(600.0)
+	_table.set_min_width(ThemePalette.WORK_TABLE_MIN_W)
 	_table.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_table.cell_action_pressed.connect(_on_row_action)
 	_table.item_selected.connect(_on_table_item_selected)
 	scroll.add_child(_table)
 
 	# ---- 文件夹列表下方的批量操作与本次运行选项 ----
-	_btn_start_all = _make_button("全部开始", "SuccessButton", _on_start_all)
+	_btn_start_all = _make_button("全部开始", ActionButton.Role.SUCCESS, _on_start_all)
 	_btn_start_all.tooltip_text = "开始所有未完成、失败或已取消的文件夹（已完成的请单独点「重跑」）"
-	_btn_stop_all = _make_button("全部停止", "DangerButton", _on_stop_all)
+	_btn_stop_all = _make_button("全部停止", ActionButton.Role.DANGER, _on_stop_all)
 	_btn_stop_all.tooltip_text = "取消排队中的任务并终止所有正在处理的任务"
-	_btn_clear_all = _make_button("全部删除", "Button", _on_clear_all)
+	_btn_clear_all = _make_button("全部删除", ActionButton.Role.SECONDARY, _on_clear_all)
 	_btn_clear_all.tooltip_text = "停止全部任务并清空列表（不会删除磁盘上的任何文件）"
 	root.add_child(_toolbar_row([_btn_start_all, _btn_stop_all, _btn_clear_all]))
 
@@ -152,9 +159,8 @@ func _build_ui() -> void:
 	var log_spacer := Control.new()
 	log_spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	log_head.add_child(log_spacer)
-	var btn_clear_log := Button.new()
-	btn_clear_log.text = "清空日志"
-	btn_clear_log.theme_type_variation = "GhostButton"
+	var btn_clear_log := ActionButton.new(
+			"清空日志", ActionButton.Role.TERTIARY, ActionButton.SizePreset.INLINE)
 	btn_clear_log.pressed.connect(_clear_log)
 	log_head.add_child(btn_clear_log)
 
@@ -173,14 +179,15 @@ func _build_ui() -> void:
 	for phase in STAGE_ORDER:
 		var cell := HBoxContainer.new()
 		cell.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		cell.add_theme_constant_override("separation", 4)
+		cell.add_theme_constant_override("separation", ThemePalette.WORK_STAGE_CELL_GAP)
 		var stage_label := Label.new()
 		stage_label.text = str(STAGE_TEXT.get(phase, phase))
 		stage_label.theme_type_variation = "Caption"
-		stage_label.custom_minimum_size.x = 42.0
+		stage_label.custom_minimum_size.x = ThemePalette.WORK_STAGE_LABEL_W
 		cell.add_child(stage_label)
 		var bar := ProgressBar.new()
-		bar.custom_minimum_size = Vector2(36, 10)
+		bar.custom_minimum_size = Vector2(
+				ThemePalette.WORK_STAGE_BAR_MIN_W, ThemePalette.WORK_STAGE_BAR_H)
 		bar.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		bar.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 		bar.max_value = 100.0
@@ -194,18 +201,15 @@ func _build_ui() -> void:
 	_log = LogView.new()
 	_log.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_log.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	_log.size_flags_stretch_ratio = 2.0
+	_log.size_flags_stretch_ratio = ThemePalette.WORK_LOG_RATIO
 	_log.custom_minimum_size.y = ThemePalette.LOG_MIN_H
 	_log.show_timestamp = true
 	_log.follow = true
 	root.add_child(_log)
 
 
-func _make_button(text: String, variation: String, handler: Callable) -> Button:
-	var button := Button.new()
-	button.text = text
-	button.theme_type_variation = variation
-	button.custom_minimum_size = Vector2(120, 34)
+func _make_button(text: String, role: ActionButton.Role, handler: Callable) -> ActionButton:
+	var button := ActionButton.new(text, role, ActionButton.SizePreset.TOOLBAR)
 	button.pressed.connect(handler)
 	return button
 
@@ -220,7 +224,7 @@ func _make_check(text: String, tip: String) -> CheckBox:
 func _toolbar_row(children: Array) -> HBoxContainer:
 	var row := HBoxContainer.new()
 	row.alignment = BoxContainer.ALIGNMENT_CENTER
-	row.add_theme_constant_override("separation", 14)
+	row.add_theme_constant_override("separation", ThemePalette.SEP_TOOLBAR)
 	for child in children:
 		row.add_child(child)
 	return row
@@ -491,21 +495,21 @@ func _set_row_actions(path: String) -> void:
 		{
 			"text": start_text,
 			"action": "start",
-			"variation": "CellSuccessButton",
+			"variation": ActionButton.variation_for(ActionButton.Role.CELL_SUCCESS),
 			"disabled": not can_start,
 			"tooltip": start_tip,
 		},
 		{
 			"text": "停止",
 			"action": "stop",
-			"variation": "CellDangerButton",
+			"variation": ActionButton.variation_for(ActionButton.Role.CELL_DANGER),
 			"disabled": not can_stop,
 			"tooltip": "终止当前任务（会结束整个处理进程树）",
 		},
 		{
 			"text": "打开目录",
 			"action": "open_output",
-			"variation": "CellButton",
+			"variation": ActionButton.variation_for(ActionButton.Role.CELL),
 			"disabled": not can_open,
 			"tooltip": (
 				"在文件管理器中打开输出文件夹"
@@ -516,7 +520,7 @@ func _set_row_actions(path: String) -> void:
 		{
 			"text": "删除",
 			"action": "remove",
-			"variation": "CellButton",
+			"variation": ActionButton.variation_for(ActionButton.Role.CELL),
 			"tooltip": "从列表移除并停止任务" if active else "从列表移除（不会删除任何文件）",
 		},
 	])

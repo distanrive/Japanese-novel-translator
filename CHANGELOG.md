@@ -3,6 +3,69 @@
 All notable changes to Japanese Novel Translator are recorded here. The root
 [`version`](version) file remains the single version source.
 
+## Unreleased — 2027-01-02
+
+- **Equal-width page frame and compact responsive config form grid.** Work,
+  Config and About now share `PageFrame`: 16 px page margins, a reserved
+  12 px scrollbar gutter and one equal-width content column. The minimum
+  content width is 784 px at the 1024×640 minimum window. Config fields now
+  use a shared `FormGrid` (12 columns with labels inline beside their
+  controls). Each field has a requested span and expands it by the amount its
+  label+control minimum width actually needs (6/12 → 9/12 is only an example,
+  not a fixed rule), wrapping only when the expanded span no longer fits.
+  When an even set of fields would otherwise leave one orphan in the last
+  row, the grid tries a more balanced grouping (for example 3+1 → 2+2).
+  Input boxes, selects, number fields and buttons take their content/minimum
+  width instead of stretching across the page. The action
+  grid still switches between 2, 3, 4 and 6 buttons per row as width changes,
+  with each compact button starting on its 12-column left edge; the footer
+  keeps a fixed status/action area. API provider and protocol share one row;
+  the manual API address field is removed (standard provider URLs come from
+  the catalog automatically); save/clear key sit directly below the API Key
+  input; model, thinking strength, fetch models and test connection share one
+  row; the six API parameters use 4 + 2 (retry) rows; translation numeric
+  options are ordered 单块最大字符 / 单块最大段落 / 上下文段落数 / 翻译并发数 on
+  one row. Filename filter keeps its existing layout, and checkboxes no
+  longer expand their clickable area across the row.
+- **Unsaved-changes indicator.** The fixed footer now persistently shows
+  “有未保存的修改” or “所有修改已保存” (or that the configuration has not been
+  read yet). It updates for every text field, select, number field, checkbox
+  and an unsaved API Key input; saving or reverting clears it.
+- **Restore window size.** The sidebar now has a “恢复窗口大小” button directly
+  above the UI-scale selector. It restores the project default window size
+  (1600×1200), first returning a maximized/fullscreen window to normal mode,
+  and respects the current UI scale's minimum window size. The restored size
+  is saved to `user://config.cfg`.
+- **Adjacent key and OCR actions.** The API Key input, “保存密钥” and
+  “清除已保存密钥” now share one inline row, with the buttons immediately
+  adjacent on the right (no action-button grid). “刷新环境信息” and
+  “准备 OCR 环境与模型” likewise share one left-aligned adjacent row below
+  the OCR status instead of the 12-column button grid.
+- **README screenshots.** Added exactly two GUI images to the README preview:
+  one work-page screenshot (`assets/gui-work.png`) and one config-page
+  screenshot (`assets/gui-config.png`).
+- **OCR environment controls moved to Config.** The OCR settings card now
+  shows the current environment/model status with refresh and
+  “准备 OCR 环境与模型” actions. About is read-only and refreshes the
+  environment probe when shown. Backend guidance points to the new location.
+- **Theme and shared-component cleanup.** Removed the eight unused theme
+  types (TrendChart, Switch, LongPressButton, DataTable,
+  CircularProgressBar, MultiTrendChart, PartitionIndicator, IntensityMap)
+  plus chart, colormap and intensity-map tokens. Added shared `PageFrame`,
+  `SettingRow`, `FormGrid`, `ActionButton`, `ActionButtonGrid` and
+  `StatusText` components; page scripts no longer hard-code colors, font
+  overrides or layout sizes.
+- **Validation.** Godot probes cover 1440p/125%, minimum size, inline labels,
+  elastic span expansion followed by wrapping, balanced orphan handling,
+  all four button-grid capacities, compact control widths, checkbox hit areas,
+  dirty state, 150% UI scaling, footer alignment, sidebar restore-window
+  control (button position and actual 1400×900 → 1600×1200 restore), adjacent
+  key/OCR action rows and fake OCR-environment messages.
+  Full offline suite: **396 tests OK (2 skipped**: uv is unavailable for the
+  lock freshness check and OpenCV is not installed for the optional crop
+  test). Version remains 2.5.0; no real backend, config, key, OCR or API was
+  used.
+
 ## 2.5.0 — 2027-01-02
 
 - **Multi-book OCR handoff, enabled by default with no switch.** A GUI folder

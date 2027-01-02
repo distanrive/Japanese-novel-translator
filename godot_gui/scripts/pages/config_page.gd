@@ -1,11 +1,10 @@
 class_name ConfigPage
-extends MarginContainer
+extends PageFrame
 ## 配置页：经后端读写 config.json。
 ##
 ## API Key 走单独的保存/清除命令，由后端用 Windows DPAPI 加密保存；
 ## 前端只显示「是否已保存 / 是否能解密」，永远拿不到明文。
 
-const ConfigColumnLayout := preload("res://scripts/ui/config_layout_column.gd")
 const MODEL_ITEMS := ["deepseek-flash", "deepseek-v4-pro"]
 const MODEL_CUSTOM := "自定义…"
 const MODEL_MAX_TOTAL_CONCURRENCY := {
@@ -15,6 +14,9 @@ const MODEL_MAX_TOTAL_CONCURRENCY := {
 const DEFAULT_MAX_TOTAL_CONCURRENCY := 256
 const DEFAULT_PROVIDER_ID := "deepseek"
 const DEFAULT_PROTOCOL_ID := "openai_chat"
+const DEFAULT_PROVIDER_LABEL := "DeepSeek"
+const DEFAULT_PROTOCOL_LABEL := "OpenAI Chat Completions"
+const DEEPSEEK_BASE_URL := "https://api.deepseek.com"
 const REASONING_ITEMS := [
 	{"label": "关闭思考", "value": "off"},
 	{"label": "低（low）", "value": "low"},
@@ -25,36 +27,17 @@ const MERGE_SOURCE_ITEMS := [
 	{"label": "与主翻译 API 相同", "value": "translation"},
 	{"label": "使用第二模型", "value": "secondary"},
 ]
-const CONTENT_MAX_W := 1000.0
-const LABEL_W := 168.0
-const FIELD_GAP := 12
-const ROOT_GAP := 12
-const BLOCK_GAP := 10
-const NOTE_GAP := 6
-const NUMERIC_COLUMNS := 2
-const NUMERIC_COL_GAP := 24
-const NUMERIC_ROW_GAP := 10
-const SPIN_W := 160.0
-const CONTROL_H := 32.0
-const SHORT_COMBO_W := 320.0
-const BUTTON_MIN_W := 112.0
-const BUTTON_H := 32.0
-const FOOTER_BUTTON_W := 160.0
-const FOOTER_BUTTON_H := 36.0
-
-
 var _provider_combo: OptionButton
 var _protocol_combo: OptionButton
 var _key_edit: LineEdit
-var _key_hint: Label
+var _key_hint: StatusText
 var _key_save_button: Button
 var _key_clear_button: Button
-var _base_url_edit: LineEdit
 var _model_combo: OptionButton
 var _model_custom: LineEdit
 var _test_button: Button
 var _models_button: Button
-var _result_label: Label
+var _result_label: StatusText
 var _temp_spin: SpinBox
 var _max_tokens_spin: SpinBox
 var _max_concurrency_spin: SpinBox
@@ -101,8 +84,9 @@ var _merge_hint: Label
 
 var _restore_button: Button
 var _save_button: Button
-var _status: Label
-var _config_error_label: Label
+var _status: StatusText
+var _dirty_label: StatusText
+var _config_error_label: StatusText
 var _recover_button: Button
 
 var _connected := false
@@ -122,11 +106,25 @@ var _env_key_providers: Array = []
 var _has_key_state_map := false
 var _has_env_provider_map := false
 var _fetched_models: Dictionary = {}
+var _api_base_url := DEEPSEEK_BASE_URL
 var _loading := false
 var _save_includes_key := false
 var _loaded_state: Dictionary = {}
 var _submitted_state: Dictionary = {}
 var _default_hint_tokens: Dictionary = {}
+var _ocr_env_status: StatusText
+var _ocr_env_detail: StatusText
+var _refresh_ocr_button: ActionButton
+var _prepare_ocr_button: ActionButton
+var _key_actions_row: HBoxContainer
+var _hint_actions_grid: ActionButtonGrid
+var _ocr_actions_row: HBoxContainer
+var _footer_actions_grid: ActionButtonGrid
+var _recover_actions_grid: ActionButtonGrid
+var _env_loading := false
+var _model_loading := false
+var _env_request_id := 0
+var _model_request_id := 0
 
 
 func _init() -> void:
@@ -142,18 +140,12 @@ func _ready() -> void:
 	_update_key_hint()
 	_update_buttons()
 	_request_config()
+	_request_ocr_environment()
 
 
 # ================================================================ 界面
 
 func _build_ui() -> void:
-	var page := ConfigColumnLayout.new()
-	page.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	page.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	page.max_content_width = CONTENT_MAX_W
-	page.content_separation = 10
-	add_child(page)
-
 	var scroll := ScrollContainer.new()
 	scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
@@ -162,11 +154,11 @@ func _build_ui() -> void:
 	scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_RESERVE
 	scroll.follow_focus = true
 	scroll.set_meta("config_scroll", true)
-	page.add_child(scroll)
+	add_child(scroll)
 
 	var root := VBoxContainer.new()
 	root.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	root.add_theme_constant_override("separation", ROOT_GAP)
+	root.add_theme_constant_override("separation", ThemePalette.FORM_ROOT_GAP)
 	root.set_meta("config_content", true)
 	scroll.add_child(root)
 
@@ -182,71 +174,77 @@ func _build_ui() -> void:
 	sub.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	root.add_child(sub)
 
-	_config_error_label = Label.new()
-	_config_error_label.theme_type_variation = "StatusError"
+	_config_error_label = StatusText.new(false, "", "error")
 	_config_error_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_config_error_label.visible = false
 	root.add_child(_config_error_label)
-	_recover_button = Button.new()
-	_recover_button.text = "备份并恢复默认配置"
-	_recover_button.theme_type_variation = "GhostButton"
+	_recover_button = ActionButton.new(
+			"备份并恢复默认配置", ActionButton.Role.TERTIARY)
 	_recover_button.visible = false
-	_recover_button.custom_minimum_size.y = BUTTON_H
 	_recover_button.tooltip_text = "仅在你明确确认后才把损坏的配置文件备份并写入默认值"
 	_recover_button.pressed.connect(_on_recover_config)
-	root.add_child(_recover_button)
+	_recover_actions_grid = ActionButtonGrid.new()
+	_recover_actions_grid.set_meta("config_actions", "recover")
+	_recover_actions_grid.add_child(_recover_button)
+	root.add_child(_recover_actions_grid)
 
 	root.add_child(_build_api_group())
 	root.add_child(_build_filename_hints_group())
 	root.add_child(_build_ocr_group())
 	root.add_child(_build_translation_group())
 	root.add_child(_build_paragraph_merge_group())
+	_wire_dirty_tracking()
 
 	# 保存栏固定在滚动区域之外，不随前面的长表单滚走。
 	var footer := PanelContainer.new()
 	footer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	footer.set_meta("config_footer", true)
-	page.add_child(footer)
+	add_child(footer)
 
-	var footer_box := HBoxContainer.new()
-	footer_box.add_theme_constant_override("separation", 12)
-	footer.add_child(footer_box)
+	_footer_actions_grid = ActionButtonGrid.new()
+	_footer_actions_grid.set_meta("config_footer_actions", true)
+	footer.add_child(_footer_actions_grid)
 
-	# 保存栏单行：状态在左（长文本省略并保留 tooltip），操作按钮在右。
-	_status = Label.new()
-	_status.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+	# 左侧状态区同时保留“未保存修改”常驻标记与临时操作结果。
+	# 整块占底栏网格的前若干栏，右侧按钮仍从 12 栏左缘开始。
+	var footer_status := HBoxContainer.new()
+	footer_status.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	footer_status.add_theme_constant_override("separation", ThemePalette.SEP_BOX)
+	footer_status.set_meta("grid_leading", true)
+	footer_status.set_meta("config_footer_status_area", true)
+	_footer_actions_grid.add_child(footer_status)
+
+	_dirty_label = StatusText.new(true, "", "idle")
+	_dirty_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_dirty_label.autowrap_mode = TextServer.AUTOWRAP_OFF
+	_dirty_label.set_meta("config_dirty", true)
+	footer_status.add_child(_dirty_label)
+
+	# 状态文字单行省略并保留 tooltip；与左侧未保存标记共用底栏状态区。
+	_status = StatusText.new(true)
 	_status.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	_status.theme_type_variation = "Caption"
 	_status.autowrap_mode = TextServer.AUTOWRAP_OFF
 	_status.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_status.clip_text = true
 	_status.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_status.set_meta("config_footer_status", true)
 	_set_status("", "idle")
-	footer_box.add_child(_status)
+	footer_status.add_child(_status)
 
-	var row := HBoxContainer.new()
-	row.alignment = BoxContainer.ALIGNMENT_END
-	row.add_theme_constant_override("separation", 14)
-	footer_box.add_child(row)
-
-	_restore_button = Button.new()
-	_restore_button.text = "恢复默认设置"
-	_restore_button.theme_type_variation = "GhostButton"
-	_restore_button.custom_minimum_size = Vector2(FOOTER_BUTTON_W, FOOTER_BUTTON_H)
+	_restore_button = ActionButton.new(
+			"恢复默认设置", ActionButton.Role.TERTIARY, ActionButton.SizePreset.FOOTER)
 	_restore_button.tooltip_text = "恢复为后端默认配置（已保存的 API Key 保留）"
 	_restore_button.set_meta("config_action", "restore")
 	_restore_button.pressed.connect(_on_restore)
-	row.add_child(_restore_button)
+	_footer_actions_grid.add_child(_restore_button)
 
-	_save_button = Button.new()
-	_save_button.text = "保存配置"
-	_save_button.theme_type_variation = "AccentButton"
-	_save_button.custom_minimum_size = Vector2(FOOTER_BUTTON_W, FOOTER_BUTTON_H)
+	_save_button = ActionButton.new(
+			"保存配置", ActionButton.Role.PRIMARY, ActionButton.SizePreset.FOOTER)
 	_save_button.tooltip_text = "保存当前配置；如果 API Key 输入框非空，也会一并加密保存"
 	_save_button.set_meta("config_action", "save")
 	_save_button.pressed.connect(_on_save)
-	row.add_child(_save_button)
+	_footer_actions_grid.add_child(_save_button)
+	_refresh_dirty_indicator()
 
 
 func _build_api_group() -> TitledGroup:
@@ -255,135 +253,121 @@ func _build_api_group() -> TitledGroup:
 	group.set_meta("config_card", "api")
 	var box := _rows(group)
 
-	# 供应商与协议位于 API 设置顶部；两者固定为 DeepSeek 官方接口。
-	var access_block := _stack(8)
+	# 供应商与协议并排在顶部。目录未到时先显示内置默认项，避免出现空白下拉框；
+	# 标准供应商的接口地址由供应商目录自动提供，界面不再提供手动地址框。
 	_provider_combo = OptionButton.new()
-	_fix_width(_provider_combo, SHORT_COMBO_W)
-	_provider_combo.item_selected.connect(_on_provider_selected)
+	_provider_combo.add_item(DEFAULT_PROVIDER_LABEL)
+	_provider_combo.set_item_metadata(0, DEFAULT_PROVIDER_ID)
 	_provider_combo.disabled = true
-	access_block.add_child(_field("API 供应商", _provider_combo,
-			"当前版本暂停对非 DeepSeek 模型的支持：此处固定为 DeepSeek。"))
-
+	_provider_combo.item_selected.connect(_on_provider_selected)
 	_protocol_combo = OptionButton.new()
-	_fix_width(_protocol_combo, SHORT_COMBO_W)
+	_protocol_combo.add_item(DEFAULT_PROTOCOL_LABEL)
+	_protocol_combo.set_item_metadata(0, DEFAULT_PROTOCOL_ID)
 	_protocol_combo.disabled = true
-	access_block.add_child(_field("API 协议", _protocol_combo,
-			"当前版本固定使用 DeepSeek 官方 OpenAI 兼容 Chat Completions 接口。"))
-
-	var deepseek_note := _note_label(
-		"当前版本暂停对除 DeepSeek 外模型的支持：仅使用 DeepSeek 官方 API"
-		+ "（OpenAI 兼容 Chat Completions，标准地址 https://api.deepseek.com），"
-		+ "模型仅限 deepseek-flash / deepseek-v4-pro。"
-		+ "联网查询仅使用 DeepSeek Search/Fetch API，并限定日文与中文维基百科。")
-	access_block.add_child(_note_row(deepseek_note))
-	box.add_child(access_block)
+	_protocol_combo.item_selected.connect(_on_protocol_selected)
+	var access_grid := _form_grid("api_access")
+	_add_form_field(access_grid, "API 供应商", _provider_combo,
+			"当前版本仅支持 DeepSeek 官方 API；此处固定为 DeepSeek。", 4)
+	_add_form_field(access_grid, "API 协议", _protocol_combo,
+			"当前版本固定使用 DeepSeek 官方 OpenAI 兼容 Chat Completions 接口。", 4)
+	box.add_child(access_grid)
+	box.add_child(_note_label(
+		"当前仅使用 DeepSeek 官方 API（OpenAI 兼容 Chat Completions）；"
+		+ "接口地址由供应商目录自动提供，无需手动填写。"
+		+ "模型仅限 deepseek-flash / deepseek-v4-pro；"
+		+ "联网查询仅使用 DeepSeek Search/Fetch API，并限定日文与中文维基百科。"))
 
 	# API Key：输入框留空不清除已保存的 Key，清除必须点单独按钮并确认。
-	var key_block := _stack(NOTE_GAP)
-	var key_row := HBoxContainer.new()
-	key_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	key_row.add_theme_constant_override("separation", FIELD_GAP)
-	key_row.set_meta("config_field", "API Key")
-	key_row.add_child(_label("API Key"))
+	# 保存/清除按钮紧邻 Key 输入框右侧，作为同一行的连续控件，不再单独占网格。
 	_key_edit = LineEdit.new()
 	_key_edit.secret = true
 	_key_edit.placeholder_text = "输入 DeepSeek API Key"
-	_key_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_prepare_field_control(_key_edit)
-	_key_edit.set_meta("config_field", "API Key")
+	_key_edit.custom_minimum_size.x = ThemePalette.FORM_TEXT_MIN_W
+	_key_edit.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
 	_key_edit.text_submitted.connect(func(_text: String): _on_save_key())
-	key_row.add_child(_key_edit)
-	_key_save_button = Button.new()
-	_key_save_button.text = "保存密钥"
-	_key_save_button.theme_type_variation = "AccentButton"
-	_standard_button(_key_save_button)
+	_prepare_field_control(_key_edit)
+	_key_save_button = ActionButton.new("保存密钥", ActionButton.Role.PRIMARY)
 	_key_save_button.set_meta("config_action", "save_key")
 	_key_save_button.tooltip_text = "用 DPAPI 加密后写入 config.json；明文不会回传"
 	_key_save_button.pressed.connect(_on_save_key)
-	key_row.add_child(_key_save_button)
-	key_block.add_child(key_row)
-
-	_key_hint = _note_label("")
-	var hint_row := _note_row(_key_hint)
-	_key_clear_button = Button.new()
-	_key_clear_button.text = "清除已保存密钥"
-	_key_clear_button.theme_type_variation = "GhostButton"
+	_key_clear_button = ActionButton.new("清除已保存密钥", ActionButton.Role.TERTIARY)
 	_key_clear_button.visible = false
-	_standard_button(_key_clear_button)
 	_key_clear_button.set_meta("config_action", "clear_key")
 	_key_clear_button.pressed.connect(_on_clear_key)
-	hint_row.add_child(_key_clear_button)
-	key_block.add_child(hint_row)
-	box.add_child(key_block)
+	_key_actions_row = HBoxContainer.new()
+	_key_actions_row.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	_key_actions_row.add_theme_constant_override("separation", ThemePalette.FORM_FIELD_GAP)
+	_key_actions_row.set_meta("config_actions", "api_key")
+	_key_actions_row.add_child(_key_edit)
+	_key_actions_row.add_child(_key_save_button)
+	_key_actions_row.add_child(_key_clear_button)
 
-	var connection_block := _stack(8)
-	_base_url_edit = LineEdit.new()
-	_base_url_edit.placeholder_text = "https://api.deepseek.com"
-	_base_url_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_base_url_edit.tooltip_text = "DeepSeek 标准 API 地址为 https://api.deepseek.com；高级用户可填写完全兼容的 DeepSeek 网关"
-	connection_block.add_child(_field("API 地址", _base_url_edit, ""))
+	var key_grid := _form_grid("api_key")
+	_add_form_field(key_grid, "API Key", _key_actions_row,
+			"API Key 只通过本机后端以 Windows DPAPI 加密保存；留空不会改动已保存的密钥。", 4)
+	box.add_child(key_grid)
 
+	_key_hint = StatusText.new(true)
+	_key_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_key_hint.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_key_hint.set_meta("config_note", true)
+	box.add_child(_key_hint)
+
+	# 模型、思考强度、获取模型、测试连接共用同一行，各自占 3 栏。
+	# 操作按钮用空的标签占位对齐到输入控件的顶边。
 	_model_combo = OptionButton.new()
-	_fix_width(_model_combo, SHORT_COMBO_W)
 	_prepare_field_control(_model_combo)
 	_model_combo.item_selected.connect(_on_model_selected)
 	_model_combo.set_meta("config_field", "模型")
 	var model_control := VBoxContainer.new()
-	model_control.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	model_control.add_theme_constant_override("separation", NOTE_GAP)
+	model_control.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	model_control.add_theme_constant_override("separation", ThemePalette.FORM_NOTE_GAP)
 	model_control.add_child(_model_combo)
 	_model_custom = LineEdit.new()
 	_model_custom.placeholder_text = "自定义模型名"
-	_model_custom.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_model_custom.custom_minimum_size.x = ThemePalette.FORM_TEXT_MIN_W
 	_prepare_field_control(_model_custom)
 	_model_custom.set_meta("config_field", "模型")
 	_model_custom.visible = false
 	model_control.add_child(_model_custom)
-	connection_block.add_child(_field("模型", model_control, ""))
+	_setup_model_combo(str(MODEL_ITEMS[0]))
 
 	_reasoning_combo = OptionButton.new()
 	_fill_reasoning_combo(_reasoning_combo)
-	_fix_width(_reasoning_combo, SHORT_COMBO_W)
-	connection_block.add_child(_field("思考模式", _reasoning_combo,
-			"DeepSeek 官方参数：thinking 开关 + reasoning_effort（low/high/max）。"
-			+ "本程序默认开启思考并使用 max；关闭思考时才会使用温度采样。"))
+	_select_combo_metadata(_reasoning_combo, "max")
 	_reasoning_budget_spin = _spin(0, 0, 1)
 	_reasoning_budget_spin.visible = false
+
+	_models_button = ActionButton.new("获取模型", ActionButton.Role.SECONDARY)
+	_models_button.set_meta("config_action", "list_models")
+	_models_button.tooltip_text = "按当前供应商的标准接口读取模型列表并填入模型下拉框；失败时仍可手动输入模型名"
+	_models_button.pressed.connect(_on_list_models)
+	_test_button = ActionButton.new("测试连接", ActionButton.Role.SECONDARY)
+	_test_button.set_meta("config_action", "test_connection")
+	_test_button.tooltip_text = "用当前供应商的标准接口、模型和输入的 Key 发送最小请求；不保存配置、不启动任务"
+	_test_button.pressed.connect(_on_test_connection)
+
+	var model_grid := _form_grid("api_model")
+	_add_form_field(model_grid, "模型", model_control,
+			"主翻译和自动术语表使用同一个 DeepSeek 模型；可手动输入自定义模型名。", 3)
+	_add_form_field(model_grid, "思考强度", _reasoning_combo,
+			"DeepSeek 官方参数：thinking 开关 + reasoning_effort（low/high/max）。"
+			+ "本程序默认开启思考并使用 max；关闭思考时才会使用温度采样。", 3)
+	_add_form_field(model_grid, "", _models_button, "", 2)
+	_add_form_field(model_grid, "", _test_button, "", 2)
+	box.add_child(model_grid)
 
 	_reasoning_hint = _note_label(
 		"本程序默认使用 reasoning_effort=max（DeepSeek 文档的服务端默认是 high）；"
 		+ "可选 low / high / max。"
 		+ "关闭思考时发送 thinking.type=disabled，此时温度才生效。")
-	connection_block.add_child(_note_row(_reasoning_hint))
-	box.add_child(connection_block)
+	box.add_child(_reasoning_hint)
 
-	var action_block := _stack(NOTE_GAP)
-	var action_row := HBoxContainer.new()
-	action_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	action_row.add_theme_constant_override("separation", FIELD_GAP)
-	action_row.set_meta("config_field", "连接检查")
-	action_row.add_child(_label("连接检查"))
-	_test_button = Button.new()
-	_test_button.text = "测试连接"
-	_standard_button(_test_button)
-	_test_button.set_meta("config_action", "test_connection")
-	_test_button.tooltip_text = "用当前表单的 API 地址、模型和输入的 Key 发送最小请求；不保存配置、不启动任务"
-	_test_button.pressed.connect(_on_test_connection)
-	action_row.add_child(_test_button)
-	_models_button = Button.new()
-	_models_button.text = "获取模型"
-	_standard_button(_models_button)
-	_models_button.set_meta("config_action", "list_models")
-	_models_button.tooltip_text = "读取当前 API 地址的模型列表并填入模型下拉框；失败时仍可手动输入模型名"
-	_models_button.pressed.connect(_on_list_models)
-	action_row.add_child(_models_button)
-	action_row.add_child(_stretch())
-	action_block.add_child(action_row)
-
-	_result_label = _note_label("", "StatusIdle")
+	_result_label = StatusText.new(false, "", "idle")
+	_result_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_result_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_result_label.set_meta("config_result", true)
-	action_block.add_child(_note_row(_result_label))
-	box.add_child(action_block)
+	box.add_child(_result_label)
 
 	_temp_spin = _spin(0.0, 2.0, 0.05)
 	_max_tokens_spin = _spin(256, 65536, 256)
@@ -392,22 +376,22 @@ func _build_api_group() -> TitledGroup:
 	_timeout_spin = _spin(15, 3600, 15)
 	_retries_spin = _spin(0, 10, 1)
 	_max_retry_wait_spin = _spin(0, 3600, 5)
-	box.add_child(_metric_grid([
-		_grid_field("总最大并发数", _max_concurrency_spin,
+	var params_grid := _form_grid("api_params")
+	_add_metric_field(params_grid, "总最大并发数", _max_concurrency_spin,
 				"所有书本、所有 API 阶段合计同时在途的请求上限。默认 256；"
 				+ "deepseek-flash 最大 2000，deepseek-v4-pro 最大 400；"
-				+ "必须严格大于翻译并发数和合并并发数。"),
-		_grid_field("温度", _temp_spin,
-				"翻译采样温度（0–2）。思考模式（默认）下 DeepSeek 会忽略该参数；仅在关闭思考时生效。"),
-		_grid_field("最大输出", _max_tokens_spin,
-				"单次翻译请求的最大输出 tokens。"),
-		_grid_field("超时（秒）", _timeout_spin,
-				"单次翻译请求的超时时间。"),
-		_grid_field("重试次数", _retries_spin,
-				"API 失败或译文校验未通过时的最大重试次数。"),
-		_grid_field("最大重试等待（秒）", _max_retry_wait_spin,
-				"Retry-After 与重试退避的等待上限（秒，0–3600）；超过上限的等待会被截断。"),
-	]))
+				+ "必须严格大于翻译并发数和合并并发数。", 3)
+	_add_metric_field(params_grid, "温度", _temp_spin,
+			"翻译采样温度（0–2）。思考模式（默认）下 DeepSeek 会忽略该参数；仅在关闭思考时生效。", 3)
+	_add_metric_field(params_grid, "最大输出", _max_tokens_spin,
+			"单次翻译请求的最大输出 tokens。", 3)
+	_add_metric_field(params_grid, "超时（秒）", _timeout_spin,
+			"单次翻译请求的超时时间。", 3)
+	_add_metric_field(params_grid, "重试次数", _retries_spin,
+			"API 失败或译文校验未通过时的最大重试次数。", 3)
+	_add_metric_field(params_grid, "最大重试等待（秒）", _max_retry_wait_spin,
+			"Retry-After 与重试退避的等待上限（秒，0–3600）；超过上限的等待会被截断。", 3)
+	box.add_child(params_grid)
 	return group
 
 
@@ -449,18 +433,14 @@ func _build_filename_hints_group() -> TitledGroup:
 	box.add_child(_field("空白/跳过词条", _hint_blank_edit,
 			"判定为 blank 空白页（不 OCR、不输出）。对应 filename_hints.blank。"))
 
-	var reset_row := HBoxContainer.new()
-	reset_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	reset_row.alignment = BoxContainer.ALIGNMENT_END
-	_hint_reset_button = Button.new()
-	_hint_reset_button.text = "恢复默认词库"
-	_hint_reset_button.theme_type_variation = "GhostButton"
-	_standard_button(_hint_reset_button)
+	_hint_actions_grid = ActionButtonGrid.new()
+	_hint_actions_grid.set_meta("config_actions", "filename_hints")
+	_hint_reset_button = ActionButton.new("恢复默认词库", ActionButton.Role.TERTIARY)
 	_hint_reset_button.set_meta("config_action", "reset_hint_tokens")
 	_hint_reset_button.tooltip_text = "把以上词条填回内置默认值；只改表单，仍需点击「保存配置」才生效"
 	_hint_reset_button.pressed.connect(_on_reset_hint_tokens)
-	reset_row.add_child(_hint_reset_button)
-	box.add_child(reset_row)
+	_hint_actions_grid.add_child(_hint_reset_button)
+	box.add_child(_hint_actions_grid)
 	return group
 
 
@@ -472,23 +452,51 @@ func _build_ocr_group() -> TitledGroup:
 
 	var backend_label := Label.new()
 	backend_label.text = "NDLOCR-Lite 检测 + 48px 识别（本地，默认）"
-	box.add_child(_field("识别引擎", backend_label,
-			"用 NDLOCR-Lite 定位文本行，再用 48px 识别模型逐行识别；保留竖排引号/标点并提高汉字准确率，不调用收费 OCR API。"))
 	_ocr_lanes_spin = _spin(1, 2, 1)
-	box.add_child(_metric_grid([
-		_grid_field("OCR 流水线 lane 数", _ocr_lanes_spin,
-				"同一本书允许同时在途的 OCR 页面 lane 数（1–2，默认 1）。"
-				+ "始终只有一个 OCR 进程、一套模型和缓存；1=逐页串行，"
-				+ "2=一页检测/预处理时另一页识别，实测可缩短 OCR 阶段约 14%。"
-				+ "GPU OCR 推荐至少 4 GB 显存；lane=2 要求至少 6 GB 显存。"),
-	]))
-	var note := Label.new()
-	note.text = (
+	var engine_grid := _form_grid("ocr_engine")
+	_add_form_field(engine_grid, "识别引擎", backend_label,
+			"用 NDLOCR-Lite 定位文本行，再用 48px 识别模型逐行识别；保留竖排引号/标点并提高汉字准确率，不调用收费 OCR API。", 6)
+	_add_metric_field(engine_grid, "OCR 流水线 lane 数", _ocr_lanes_spin,
+			"同一本书允许同时在途的 OCR 页面 lane 数（1–2，默认 1）。"
+			+ "始终只有一个 OCR 进程、一套模型和缓存；1=逐页串行，"
+			+ "2=一页检测/预处理时另一页识别，实测可缩短 OCR 阶段约 14%。"
+			+ "GPU OCR 推荐至少 4 GB 显存；lane=2 要求至少 6 GB 显存。", 3)
+	box.add_child(engine_grid)
+	var note := _note_label(
 		"NDLOCR-Lite 检测 + 48px 识别使用独立本地环境（检测为 CPU/ONNX，识别默认自动选择 GPU，"
-		+ "不可用时回退 CPU），首次使用请在“关于”页点击“准备 OCR 模型”。")
-	note.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	note.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		+ "不可用时回退 CPU），首次使用请在下方查看状态并点击“准备 OCR 环境与模型”。")
 	box.add_child(note)
+	box.add_child(HSeparator.new())
+
+	_ocr_env_status = StatusText.new(false, "等待连接后端…", "idle")
+	_ocr_env_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_ocr_env_status.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_ocr_env_status.set_meta("ocr_environment_status", true)
+	box.add_child(_ocr_env_status)
+
+	_ocr_env_detail = StatusText.new(true, "", "idle")
+	_ocr_env_detail.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_ocr_env_detail.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_ocr_env_detail.set_meta("ocr_environment_detail", true)
+	box.add_child(_ocr_env_detail)
+
+	# 刷新/准备按钮紧邻排列并靠左，不占用单独的 12 栏操作网格。
+	_ocr_actions_row = HBoxContainer.new()
+	_ocr_actions_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_ocr_actions_row.alignment = BoxContainer.ALIGNMENT_BEGIN
+	_ocr_actions_row.add_theme_constant_override("separation", ThemePalette.FORM_FIELD_GAP)
+	_ocr_actions_row.set_meta("config_actions", "ocr_environment")
+	box.add_child(_ocr_actions_row)
+	_refresh_ocr_button = ActionButton.new("刷新环境信息", ActionButton.Role.TERTIARY)
+	_refresh_ocr_button.set_meta("config_action", "refresh_ocr_environment")
+	_refresh_ocr_button.tooltip_text = "重新检测本机 OCR 环境与模型完整性，不保存配置、不启动任务"
+	_refresh_ocr_button.pressed.connect(_on_refresh_ocr_environment)
+	_ocr_actions_row.add_child(_refresh_ocr_button)
+	_prepare_ocr_button = ActionButton.new("准备 OCR 环境与模型", ActionButton.Role.SECONDARY)
+	_prepare_ocr_button.set_meta("config_action", "prepare_ocr_environment")
+	_prepare_ocr_button.tooltip_text = "创建或修复独立 OCR 环境并校验模型；耗时取决于需要下载的内容"
+	_prepare_ocr_button.pressed.connect(_on_prepare_ocr_environment)
+	_ocr_actions_row.add_child(_prepare_ocr_button)
 	return group
 
 
@@ -502,51 +510,61 @@ func _build_translation_group() -> TitledGroup:
 	_max_blocks_spin = _spin(1, 500, 1)
 	_translation_concurrency_spin = _spin(1, 256, 1)
 	_context_paragraphs_spin = _spin(0, 500, 5)
-	box.add_child(_metric_grid([
-		_grid_field("单块最大字符", _max_source_spin,
-				"每次翻译请求包含的日文源文本最大字符数。"),
-		_grid_field("单块最大段落", _max_blocks_spin,
-				"每次翻译请求包含的最大文本块数量。"),
-		_grid_field("翻译并发数", _translation_concurrency_spin,
-				"同时进行的主翻译分块请求数（1–256，默认 64）。1=串行；"
-				+ "实际并发不超过分块总数。不改变提示词、上下文或思考档位；"
-				+ "若出现 429 或请求明显变慢，应调低。"),
-		_grid_field("上下文段落数", _context_paragraphs_spin,
-				"从当前分块之前和之后各取最近 N 个完整原文段落作为只读上下文；"
-				+ "只给原文，不按字符截断，不翻译也不输出。0=关闭；默认 100。"),
-	]))
+	var numeric_grid := _form_grid("translation_numeric")
+	_add_metric_field(numeric_grid, "单块最大字符", _max_source_spin,
+			"每次翻译请求包含的日文源文本最大字符数。", 3)
+	_add_metric_field(numeric_grid, "单块最大段落", _max_blocks_spin,
+			"每次翻译请求包含的最大文本块数量。", 3)
+	_add_metric_field(numeric_grid, "上下文段落数", _context_paragraphs_spin,
+			"从当前分块之前和之后各取最近 N 个完整原文段落作为只读上下文；"
+			+ "只给原文，不按字符截断，不翻译也不输出。0=关闭；默认 100。", 3)
+	_add_metric_field(numeric_grid, "翻译并发数", _translation_concurrency_spin,
+			"同时进行的主翻译分块请求数（1–256，默认 64）。1=串行；"
+			+ "实际并发不超过分块总数。不改变提示词、上下文或思考档位；"
+			+ "若出现 429 或请求明显变慢，应调低。", 3)
+	box.add_child(numeric_grid)
 	# 数值参数与下方路径/提示词输入用细分隔线区分，避免两类不同性质的长字段混在一起。
 	box.add_child(HSeparator.new())
 
 	_glossary_edit = LineEdit.new()
 	_glossary_edit.placeholder_text = "可选：术语表文件路径（留空则不使用）"
-	_glossary_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_glossary_edit.tooltip_text = "术语表文件路径，留空则不使用"
-	box.add_child(_field("术语表路径", _glossary_edit, ""))
+	_glossary_edit.custom_minimum_size.x = ThemePalette.FORM_PATH_MIN_W
+	var paths_a := _form_grid("translation_paths_a")
+	_add_form_field(paths_a, "术语表路径", _glossary_edit,
+			"术语表文件路径，留空则不使用。", 6)
 
 	_series_glossary_edit = LineEdit.new()
 	_series_glossary_edit.placeholder_text = "可选：系列级术语表（本书术语可覆盖未锁定项）"
-	box.add_child(_field("系列术语表", _series_glossary_edit, ""))
+	_series_glossary_edit.custom_minimum_size.x = ThemePalette.FORM_PATH_MIN_W
+	_add_form_field(paths_a, "系列术语表", _series_glossary_edit,
+			"系列级术语表路径；本书术语可覆盖未锁定项。", 6)
+	box.add_child(paths_a)
 	_generate_glossary_check = _check("自动生成术语表（解析后、翻译前）",
 			"解析完成后、翻译开始前，用本地解析的日文正文和仅限日文/中文维基百科的 DeepSeek 检索结果生成术语表，"
 			+ "写入 work/generated_glossary.json，并在翻译时自动使用。仅解析、仅导出不执行。"
 			+ "手工填写的术语表/系列术语表优先，不会被自动覆盖。")
-	box.add_child(_indent_control(_generate_glossary_check))
+	box.add_child(_generate_glossary_check)
 	_prompt_edit = LineEdit.new()
 	_prompt_edit.placeholder_text = "可选：自定义提示词 JSON（留空使用版本化内置提示词）"
-	box.add_child(_field("自定义提示词", _prompt_edit, ""))
+	_prompt_edit.custom_minimum_size.x = ThemePalette.FORM_PATH_MIN_W
 	_style_notes_edit = LineEdit.new()
 	_style_notes_edit.placeholder_text = "可选：翻译说明 / 语气表文本文件（UTF-8）"
-	box.add_child(_field("翻译说明/语气表", _style_notes_edit, ""))
+	_style_notes_edit.custom_minimum_size.x = ThemePalette.FORM_PATH_MIN_W
+	var paths_b := _form_grid("translation_paths_b")
+	_add_form_field(paths_b, "自定义提示词", _prompt_edit,
+			"自定义提示词 JSON 路径；留空使用版本化内置提示词。", 6)
+	_add_form_field(paths_b, "翻译说明/语气表", _style_notes_edit,
+			"翻译说明 / 语气表文本文件路径（UTF-8）。", 6)
+	box.add_child(paths_b)
 
 	_log_keep_spin = _spin(0, 100, 1)
-	box.add_child(_metric_grid([
-		_grid_field("保留日志份数", _log_keep_spin,
-				"运行日志保留的最近份数（含当前 run.log）；0=不保留历史。"),
-	]))
+	var runtime_grid := _form_grid("runtime_log")
+	_add_metric_field(runtime_grid, "保留日志份数", _log_keep_spin,
+			"运行日志保留的最近份数（含当前 run.log）；0=不保留历史。", 3)
+	box.add_child(runtime_grid)
 	_extract_glossary_check = _check("提取术语候选（待审）",
 			"翻译后额外调用一次模型，把候选写入 glossary_candidates.jsonl；默认关闭，绝不自动改正式术语表。")
-	box.add_child(_indent_control(_extract_glossary_check))
+	box.add_child(_extract_glossary_check)
 	return group
 
 
@@ -559,15 +577,19 @@ func _build_paragraph_merge_group() -> TitledGroup:
 	_merge_enabled_check = _check("启用模型段落合并（仅分组，不改写译文）",
 			"翻译后额外调用一次模型，只按 block_id 决定哪些相邻短段属于同一自然段；"
 			+ "不会改写或重译正文。默认关闭，关闭时导出与原行为完全一致。")
-	box.add_child(_indent_control(_merge_enabled_check))
+	box.add_child(_merge_enabled_check)
 
 	_merge_source_combo = OptionButton.new()
-	_fix_width(_merge_source_combo, SHORT_COMBO_W)
 	_fill_value_combo(_merge_source_combo, MERGE_SOURCE_ITEMS)
 	_merge_source_combo.item_selected.connect(_on_merge_source_changed)
-	box.add_child(_field("合并模型来源", _merge_source_combo,
+	_merge_reasoning_combo = OptionButton.new()
+	_fill_reasoning_combo(_merge_reasoning_combo)
+	_merge_reasoning_combo.item_selected.connect(_on_merge_reasoning_changed)
+	_select_combo_metadata(_merge_reasoning_combo, "high")
+	var merge_options := _form_grid("paragraph_merge_options")
+	_add_form_field(merge_options, "合并模型来源", _merge_source_combo,
 			"与主翻译 API 相同：沿用 DeepSeek 主模型，合并思考单独设置（默认 high，可改 off/low/high/max）。"
-			+ "使用第二模型：必须显式填写 DeepSeek 模型名；不自动选择更便宜的低配模型。"))
+			+ "使用第二模型：必须显式填写 DeepSeek 模型名；不自动选择更便宜的低配模型。", 3)
 
 	# Non-DeepSeek provider/protocol controls are intentionally hidden in
 	# 1.6.0.  The controls still exist so the shared save/key helpers stay
@@ -582,58 +604,54 @@ func _build_paragraph_merge_group() -> TitledGroup:
 	_merge_base_url_edit.text = "https://api.deepseek.com"
 
 	_merge_model_edit = LineEdit.new()
-	_merge_model_edit.placeholder_text = "显式填写 DeepSeek 模型名（如 deepseek-v4-pro）"
-	box.add_child(_field("第二模型", _merge_model_edit,
+	_merge_model_edit.placeholder_text = "如 deepseek-v4-pro"
+	_merge_model_edit.custom_minimum_size.x = ThemePalette.FORM_TEXT_MIN_W
+	_add_form_field(merge_options, "第二模型", _merge_model_edit,
 			"第二模型名称，必须是 deepseek-flash 或 deepseek-v4-pro，由你明确填写；"
-			+ "程序不会自动选择最低档/轻量模型。"))
+			+ "程序不会自动选择最低档/轻量模型。", 4)
 
-	var merge_key_row := HBoxContainer.new()
-	merge_key_row.add_theme_constant_override("separation", 8)
-	merge_key_row.add_child(_label("第二模型 Key"))
+	var merge_key_control := HBoxContainer.new()
+	merge_key_control.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	merge_key_control.add_theme_constant_override("separation", ThemePalette.SEP_BOX)
 	_merge_key_edit = LineEdit.new()
 	_merge_key_edit.secret = true
 	_merge_key_edit.placeholder_text = "可选：输入所选第二模型供应商的 API Key"
 	_merge_key_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	merge_key_row.add_child(_merge_key_edit)
-	_merge_key_save_button = Button.new()
-	_merge_key_save_button.text = "保存第二模型密钥"
-	_merge_key_save_button.theme_type_variation = "AccentButton"
-	_standard_button(_merge_key_save_button)
+	merge_key_control.add_child(_merge_key_edit)
+	_merge_key_save_button = ActionButton.new(
+			"保存第二模型密钥", ActionButton.Role.PRIMARY)
 	_merge_key_save_button.tooltip_text = "用 DPAPI 加密保存到所选第二模型供应商名下；明文不回传、不写入日志"
 	_merge_key_save_button.pressed.connect(_on_save_merge_key)
-	merge_key_row.add_child(_merge_key_save_button)
+	merge_key_control.add_child(_merge_key_save_button)
 	# 第二模型 Key 输入在 DeepSeek-only 模式下隐藏：同一供应商沿用主 Key，
 	# 需要独立 Key 时可用 NOVEL_TRANSLATOR_MERGE_API_KEY 环境变量。
 	_merge_key_edit.visible = false
 	_merge_key_save_button.visible = false
 
-	_merge_reasoning_combo = OptionButton.new()
-	_fix_width(_merge_reasoning_combo, SHORT_COMBO_W)
-	_fill_reasoning_combo(_merge_reasoning_combo)
-	_merge_reasoning_combo.item_selected.connect(_on_merge_reasoning_changed)
-	box.add_child(_field("合并思考", _merge_reasoning_combo,
+	_add_form_field(merge_options, "合并思考", _merge_reasoning_combo,
 			"只控制段落合并调用，独立于主翻译思考设置。默认高（high）；思考 token 计入输出上限，"
-			+ "输出上限沿用主翻译的“最大输出 tokens”（默认 65536）。可显式改选 off/low/high/max。"))
+			+ "输出上限沿用主翻译的“最大输出 tokens”（默认 65536）。可显式改选 off/low/high/max。", 3)
+	box.add_child(merge_options)
 
 	_merge_budget_spin = _spin(0, 0, 1)
 	_merge_batch_spin = _spin(1, 200, 1)
 	_merge_concurrency_spin = _spin(1, 256, 1)
-	box.add_child(_metric_grid([
-		_grid_field("每批最多段落", _merge_batch_spin,
-				"每次请求送去分组的最大文本块数；段落组不会跨批、标题或插图。"),
-		_grid_field("合并并发数", _merge_concurrency_spin,
-				"同时进行的段落合并批次数（1–256，默认 64）。1=串行；"
-				+ "实际并发不超过批次总数；结果仍按原批次顺序拼接，失败批仍回退保留原段落。"
-				+ "若出现 429 或请求明显变慢，应调低。"),
-	]))
+	var merge_numeric := _form_grid("paragraph_merge_numeric")
+	_add_metric_field(merge_numeric, "每批最多段落", _merge_batch_spin,
+			"每次请求送去分组的最大文本块数；段落组不会跨批、标题或插图。", 3)
+	_add_metric_field(merge_numeric, "合并并发数", _merge_concurrency_spin,
+			"同时进行的段落合并批次数（1–256，默认 64）。1=串行；"
+			+ "实际并发不超过批次总数；结果仍按原批次顺序拼接，失败批仍回退保留原段落。"
+			+ "若出现 429 或请求明显变慢，应调低。", 3)
+	box.add_child(merge_numeric)
 
 	_merge_hint = _note_label(
 		"与主翻译 API 相同：复用 DeepSeek 模型；合并思考单独设置，默认 high；输出上限沿用主翻译设置。")
-	box.add_child(_note_row(_merge_hint))
+	box.add_child(_merge_hint)
 	return group
 
 
-func _stack(separation: int = 8) -> VBoxContainer:
+func _stack(separation: int = ThemePalette.SEP_BOX) -> VBoxContainer:
 	var stack := VBoxContainer.new()
 	stack.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	stack.add_theme_constant_override("separation", separation)
@@ -641,18 +659,9 @@ func _stack(separation: int = 8) -> VBoxContainer:
 
 
 func _rows(group: TitledGroup) -> VBoxContainer:
-	var box := _stack(BLOCK_GAP)
+	var box := _stack(ThemePalette.FORM_ROW_GAP)
 	group.content.add_child(box)
 	return box
-
-
-func _label(text: String) -> Label:
-	var label := Label.new()
-	label.text = text
-	label.custom_minimum_size.x = LABEL_W
-	label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	label.set_meta("config_label", text)
-	return label
 
 
 func _note_label(text: String, variation: String = "Caption") -> Label:
@@ -665,101 +674,55 @@ func _note_label(text: String, variation: String = "Caption") -> Label:
 	return label
 
 
-func _note_row(control: Control) -> HBoxContainer:
-	var row := _indent_control(control)
-	control.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	return row
-
-
-func _indent_control(control: Control) -> HBoxContainer:
-	var row := HBoxContainer.new()
-	row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	row.add_theme_constant_override("separation", FIELD_GAP)
-	var indent := Control.new()
-	indent.custom_minimum_size.x = LABEL_W
-	indent.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	row.add_child(indent)
-	row.add_child(control)
-	return row
-
-
-func _stretch() -> Control:
-	var spacer := Control.new()
-	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	return spacer
-
-
 func _prepare_field_control(control: Control) -> void:
 	if control is LineEdit or control is OptionButton or control is SpinBox:
-		control.custom_minimum_size.y = maxf(control.custom_minimum_size.y, CONTROL_H)
+		control.custom_minimum_size.y = maxf(
+				control.custom_minimum_size.y, ThemePalette.CONTROL_H)
 
 
-func _fix_width(control: Control, width: float) -> void:
-	control.custom_minimum_size.x = width
-	control.custom_maximum_size.x = width
+func _form_grid(grid_name: String) -> FormGrid:
+	var grid := FormGrid.new()
+	grid.set_meta("config_grid", true)
+	grid.set_meta("config_grid_name", grid_name)
+	return grid
 
 
-func _standard_button(button: Button) -> void:
-	button.custom_minimum_size = Vector2(
-			maxf(button.custom_minimum_size.x, BUTTON_MIN_W),
-			maxf(button.custom_minimum_size.y, BUTTON_H))
-
-
-func _field(label_text: String, control: Control, tip: String) -> HBoxContainer:
-	var field := HBoxContainer.new()
-	field.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	field.add_theme_constant_override("separation", FIELD_GAP)
-	field.set_meta("config_field", label_text)
-	var label := _label(label_text)
-	if not tip.is_empty():
-		label.tooltip_text = tip
-	field.add_child(label)
+func _add_form_field(grid: FormGrid, label_text: String, control: Control,
+		tip: String, span: int) -> SettingRow:
 	_prepare_field_control(control)
-	# 短下拉框和 SpinBox 自带最大宽度（不拉伸）；长文本输入仍填满内容列。
-	if control.custom_maximum_size.x < 0.0:
-		control.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	if not tip.is_empty() and not (control is CheckBox):
-		control.tooltip_text = tip
-	control.set_meta("config_field", label_text)
-	field.add_child(control)
+	control.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	var field := SettingRow.new(label_text, control, tip, SettingRow.Layout.INLINE)
+	field.set_meta("column_span", clampi(span, 1, FormGrid.COLUMNS))
+	field.set_meta("config_form_field", label_text)
+	if not label_text.is_empty():
+		field.set_meta("config_field_label", label_text)
+	grid.add_child(field)
 	return field
 
 
-func _grid_field(label_text: String, control: Control, tip: String) -> HBoxContainer:
-	var field := _field(label_text, control, tip)
+func _add_metric_field(grid: FormGrid, label_text: String, control: Control,
+		tip: String, span: int) -> SettingRow:
+	var field := _add_form_field(grid, label_text, control, tip, span)
 	field.set_meta("config_metric", label_text)
 	field.size_flags_vertical = Control.SIZE_SHRINK_BEGIN
 	control.set_meta("config_metric", label_text)
 	return field
 
 
-func _metric_grid(fields: Array) -> GridContainer:
-	var grid := GridContainer.new()
-	grid.columns = NUMERIC_COLUMNS
-	grid.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	grid.add_theme_constant_override("h_separation", NUMERIC_COL_GAP)
-	grid.add_theme_constant_override("v_separation", NUMERIC_ROW_GAP)
-	grid.set_meta("config_grid", true)
-	grid.set_meta("config_grid_columns", NUMERIC_COLUMNS)
-	for field in fields:
-		grid.add_child(field)
-	# 固定两列的最后一格即使为空也保留等宽占位，单值行与双值行的列宽保持一致。
-	if fields.size() % NUMERIC_COLUMNS != 0:
-		var spacer := Control.new()
-		spacer.name = "MetricColumnSpacer"
-		spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		spacer.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		spacer.set_meta("config_grid_spacer", true)
-		grid.add_child(spacer)
-	return grid
+## 文件名过滤区沿用原布局：左侧标签列 + 右侧填充输入框。
+func _field(label_text: String, control: Control, tip: String) -> SettingRow:
+	_prepare_field_control(control)
+	control.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	return SettingRow.new(label_text, control, tip, SettingRow.Layout.FILTER)
 
 
 func _check(text: String, tip: String) -> CheckBox:
 	var check := CheckBox.new()
 	check.text = text
 	check.tooltip_text = tip
-	check.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	check.custom_minimum_size.y = CONTROL_H
+	# 只让勾选图标与文字本身响应点击，行内空白区域不再触发切换。
+	check.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	check.custom_minimum_size.y = ThemePalette.CONTROL_H
 	check.set_meta("config_toggle", text)
 	return check
 
@@ -769,8 +732,8 @@ func _spin(minimum: float, maximum: float, step: float) -> SpinBox:
 	spin.min_value = minimum
 	spin.max_value = maximum
 	spin.step = step
-	spin.custom_minimum_size = Vector2(SPIN_W, CONTROL_H)
-	spin.custom_maximum_size = Vector2(SPIN_W, CONTROL_H)
+	spin.custom_minimum_size = Vector2(
+			ThemePalette.FORM_SPIN_MIN_W, ThemePalette.CONTROL_H)
 	spin.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
 	spin.allow_greater = false
 	spin.allow_lesser = false
@@ -1025,13 +988,25 @@ func _on_provider_selected(index: int) -> void:
 	else:
 		var spec := _provider_spec(provider_id)
 		_select_combo_metadata(_protocol_combo, str(spec.get("protocol", DEFAULT_PROTOCOL_ID)))
-		_base_url_edit.text = str(spec.get("base_url", ""))
+		# 标准供应商的接口地址取自目录，不要求界面手动填写。
+		_api_base_url = str(spec.get("base_url", DEEPSEEK_BASE_URL)) \
+				if not spec.is_empty() else DEEPSEEK_BASE_URL
 		var default_model := str(spec.get("default_model", ""))
 		if default_model.is_empty():
 			default_model = _current_model()
 		_setup_model_combo(default_model)
 	if _pending_kind.is_empty():
 		_set_result("", "idle")
+	_update_key_hint()
+	_update_buttons()
+
+
+func _on_protocol_selected(index: int) -> void:
+	if _loading or index < 0 or index >= _protocol_combo.item_count:
+		return
+	var spec := _provider_spec(_current_provider_id())
+	if not spec.is_empty():
+		_api_base_url = str(spec.get("base_url", DEEPSEEK_BASE_URL))
 	_update_key_hint()
 	_update_buttons()
 
@@ -1188,10 +1163,12 @@ func _update_total_concurrency_limit(clamp_value: bool = true) -> void:
 
 func _request_config() -> void:
 	if not _pending_kind.is_empty():
+		_refresh_dirty_indicator()
 		return
 	if not NetClient.is_authenticated():
 		_connected = false
 		_update_buttons()
+		_refresh_dirty_indicator()
 		return
 	_connected = true
 	_pending_kind = "get"
@@ -1199,6 +1176,7 @@ func _request_config() -> void:
 	_pending_provider = ""
 	_pending_id = int(NetClient.send_command(JntProto.CMD_CONFIG_GET, {}))
 	_update_buttons()
+	_refresh_dirty_indicator()
 
 
 func _on_connected() -> void:
@@ -1208,8 +1186,10 @@ func _on_connected() -> void:
 	_pending_provider = ""
 	_submitted_state = {}
 	_request_config()
+	_request_ocr_environment()
 	_update_key_hint()
 	_update_buttons()
+	_refresh_dirty_indicator()
 
 
 func _on_disconnected() -> void:
@@ -1223,17 +1203,109 @@ func _on_disconnected() -> void:
 	_set_status("与后端断开连接，等待自动重连…", "warn")
 	if was_api_pending:
 		_set_result("与后端断开连接，操作已中断", "error")
+	_env_loading = false
+	_model_loading = false
+	_env_request_id = 0
+	_model_request_id = 0
+	if _ocr_env_status != null:
+		_ocr_env_status.set_status("与后端断开连接，OCR 环境状态未知", "warn")
+		_ocr_env_detail.set_status("", "idle")
 	_update_key_hint()
 	_update_buttons()
+	_refresh_dirty_indicator()
 
 
 func _on_visibility_changed() -> void:
 	if visible:
 		_request_config()
+		if NetClient.is_authenticated():
+			_request_ocr_environment()
 
 
 func _is_dirty() -> bool:
-	return not _loaded_state.is_empty() and _form_state() != _loaded_state
+	if _loaded_state.is_empty():
+		return false
+	return _form_state() != _loaded_state or not _key_edit.text.is_empty()
+
+
+func _wire_dirty_tracking() -> void:
+	_connect_dirty_controls(self)
+
+
+func _connect_dirty_controls(node: Node) -> void:
+	for child in node.get_children():
+		if child is SpinBox:
+			var spin := child as SpinBox
+			if not spin.value_changed.is_connected(_on_dirty_spin_changed):
+				spin.value_changed.connect(_on_dirty_spin_changed)
+			continue
+		if child is OptionButton:
+			var option := child as OptionButton
+			if not option.item_selected.is_connected(_on_dirty_option_selected):
+				option.item_selected.connect(_on_dirty_option_selected)
+			continue
+		if child is CheckBox:
+			var check := child as CheckBox
+			if not check.toggled.is_connected(_on_dirty_check_toggled):
+				check.toggled.connect(_on_dirty_check_toggled)
+			continue
+		if child is LineEdit:
+			var edit := child as LineEdit
+			if not edit.text_changed.is_connected(_on_dirty_text_changed):
+				edit.text_changed.connect(_on_dirty_text_changed)
+			continue
+		_connect_dirty_controls(child)
+
+
+func _on_dirty_spin_changed(_value: float) -> void:
+	if _loading:
+		return
+	_refresh_dirty_indicator()
+
+
+func _on_dirty_option_selected(_index: int) -> void:
+	if _loading:
+		return
+	_refresh_dirty_indicator()
+
+
+func _on_dirty_check_toggled(_pressed: bool) -> void:
+	if _loading:
+		return
+	_refresh_dirty_indicator()
+
+
+func _on_dirty_text_changed(_text: String) -> void:
+	if _loading:
+		return
+	_refresh_dirty_indicator()
+
+
+func _refresh_dirty_indicator() -> void:
+	if _dirty_label == null:
+		return
+	if _loaded_state.is_empty():
+		var pending_read := _pending_kind == "get"
+		_dirty_label.set_status(
+				"正在读取配置…" if pending_read else "配置尚未读取", "idle")
+		_dirty_label.tooltip_text = (
+				"正在从后端读取已保存配置。" if pending_read
+				else "连接后端并读取配置后，这里会显示保存状态。")
+		_dirty_label.set_meta("config_dirty", false)
+		return
+	var form_changed := _form_state() != _loaded_state
+	var key_changed := not _key_edit.text.is_empty()
+	if form_changed or key_changed:
+		_dirty_label.set_status("有未保存的修改", "warn")
+		var detail := "当前表单包含尚未保存的修改；点击“保存配置”后生效。"
+		if key_changed:
+			detail += " API Key 输入框中的新密钥也尚未保存。"
+		_dirty_label.tooltip_text = detail
+		_dirty_label.set_meta("config_dirty", true)
+	else:
+		_dirty_label.set_status("所有修改已保存", "idle")
+		_dirty_label.tooltip_text = "当前表单与已保存配置一致。"
+		_dirty_label.set_meta("config_dirty", false)
 
 
 func _split_hint_tokens(text: String) -> Array:
@@ -1271,7 +1343,7 @@ func _form_state() -> Dictionary:
 	return {
 		"api.provider": _current_provider_id(),
 		"api.protocol": _current_protocol_id(),
-		"api.base_url": _base_url_edit.text.strip_edges(),
+		"api.base_url": _api_base_url,
 		"api.model": _current_model(),
 		"api.temperature": _temp_spin.value,
 		"api.max_output_tokens": int(_max_tokens_spin.value),
@@ -1340,8 +1412,10 @@ func _apply_config(msg: Dictionary) -> void:
 		if _protocol_combo.item_count > 0:
 			_protocol_combo.select(0)
 
-	var fallback_url := str(spec.get("base_url", "https://api.deepseek.com")) if not spec.is_empty() else "https://api.deepseek.com"
-	_base_url_edit.text = str(api.get("base_url", fallback_url))
+	var fallback_url := str(spec.get("base_url", DEEPSEEK_BASE_URL)) \
+			if not spec.is_empty() else DEEPSEEK_BASE_URL
+	var saved_base_url := str(api.get("base_url", fallback_url)).strip_edges()
+	_api_base_url = saved_base_url if not saved_base_url.is_empty() else fallback_url
 	_ocr_lanes_spin.value = float(ocr.get("lanes", 1))
 	var model_value := str(api.get("model", ""))
 	if model_value.is_empty() and not spec.is_empty():
@@ -1415,6 +1489,7 @@ func _apply_config(msg: Dictionary) -> void:
 	_loaded_state = _form_state()
 	_loading = false
 	_update_buttons()
+	_refresh_dirty_indicator()
 
 
 func _apply_key_state(msg: Dictionary) -> void:
@@ -1490,31 +1565,25 @@ func _update_key_hint() -> void:
 		_key_edit.placeholder_text = "输入 %s API Key" % label
 
 	if not _connected:
-		_key_hint.text = "等待连接后端…"
-		_key_hint.theme_type_variation = "Caption"
+		_key_hint.set_status("等待连接后端…", "idle")
 	elif has_stored and not stored_ok:
 		var reason := str(state.get("error", ""))
 		if reason.is_empty() and provider_id == _saved_provider_id:
 			reason = _key_msg
 		if reason.is_empty():
 			reason = "未知错误"
-		_key_hint.text = "已保存的 API Key 无法解密（%s）——请重新输入并保存" % reason
-		_key_hint.theme_type_variation = "CaptionError"
+		_key_hint.set_status("已保存的 API Key 无法解密（%s）——请重新输入并保存" % reason, "error")
 	elif has_stored:
-		_key_hint.text = "已保存（留空不会改动）。使用 Windows DPAPI 加密，仅当前用户可解密。"
-		_key_hint.theme_type_variation = "Caption"
+		_key_hint.set_status("已保存（留空不会改动）。使用 Windows DPAPI 加密，仅当前用户可解密。", "idle")
 	elif env_provider:
 		var names_text := _join_names(env_names)
 		if names_text.is_empty():
 			names_text = "环境变量"
-		_key_hint.text = "界面中尚未保存 Key；当前可以使用环境变量 %s。" % names_text
-		_key_hint.theme_type_variation = "Caption"
+		_key_hint.set_status("界面中尚未保存 Key；当前可以使用环境变量 %s。" % names_text, "idle")
 	elif not requires_key:
-		_key_hint.text = "此供应商不需要 API Key；本地服务可留空。"
-		_key_hint.theme_type_variation = "Caption"
+		_key_hint.set_status("此供应商不需要 API Key；本地服务可留空。", "idle")
 	else:
-		_key_hint.text = "尚未保存 API Key——填写后点「保存密钥」，或随「保存配置」一并保存。"
-		_key_hint.theme_type_variation = "CaptionWarn"
+		_key_hint.set_status("尚未保存 API Key——填写后点「保存密钥」，或随「保存配置」一并保存。", "warn")
 
 
 func _update_buttons() -> void:
@@ -1527,7 +1596,93 @@ func _update_buttons() -> void:
 	_test_button.disabled = not writable
 	_models_button.disabled = not writable
 	_hint_reset_button.disabled = not writable
+	_update_ocr_env_buttons()
 	_update_merge_controls()
+
+
+# ================================================================ OCR 环境
+
+func _request_ocr_environment() -> void:
+	if _ocr_env_status == null:
+		return
+	if not _connected or not NetClient.is_authenticated():
+		_env_loading = false
+		_ocr_env_status.set_status("后端尚未连接，无法检测 OCR 环境", "warn")
+		_ocr_env_detail.set_status("", "idle")
+		_update_ocr_env_buttons()
+		return
+	if _env_loading or _model_loading:
+		return
+	_env_loading = true
+	_env_request_id = 0
+	_ocr_env_status.set_status("正在检测 OCR 环境…", "idle")
+	_ocr_env_detail.set_status("读取本机运行环境、模型文件与校验结果。", "idle")
+	_update_ocr_env_buttons()
+	_env_request_id = int(NetClient.send_command(JntProto.CMD_ENV_PROBE, {}))
+
+
+func _on_refresh_ocr_environment() -> void:
+	if _env_loading or _model_loading:
+		return
+	_request_ocr_environment()
+
+
+func _on_prepare_ocr_environment() -> void:
+	if _env_loading or _model_loading:
+		return
+	if not _connected or not NetClient.is_authenticated():
+		_ocr_env_status.set_status("后端尚未连接，无法准备 OCR 环境", "error")
+		_update_ocr_env_buttons()
+		return
+	_model_loading = true
+	_model_request_id = 0
+	_ocr_env_status.set_status("正在准备 OCR 环境与模型，请稍候…", "idle")
+	_ocr_env_detail.set_status("需要下载或修复时可能耗时较长；完成后会自动刷新状态。", "idle")
+	_update_ocr_env_buttons()
+	_model_request_id = int(NetClient.send_command(JntProto.CMD_MODEL_PREPARE, {}))
+
+
+func _on_ocr_environment_info(msg: Dictionary) -> void:
+	if not _env_loading or int(msg.get("id", 0)) != _env_request_id:
+		return
+	_env_loading = false
+	_apply_ocr_environment_summary(msg)
+	_update_ocr_env_buttons()
+
+
+func _apply_ocr_environment_summary(info: Dictionary) -> void:
+	var summary := OcrEnvironmentFormat.summary(info)
+	_ocr_env_status.set_status(str(summary.get("title", "OCR 环境状态未知")), str(summary.get("tone", "idle")))
+	_ocr_env_detail.set_status(str(summary.get("detail", "")), "idle")
+
+
+func _on_ocr_environment_ack(msg: Dictionary, _cmd: String) -> void:
+	if not _model_loading or int(msg.get("id", 0)) != _model_request_id:
+		return
+	_model_loading = false
+	if not bool(msg.get("ok", false)):
+		_finish_ocr_environment_error(
+				"OCR 环境准备失败", str(msg.get("error", "未知错误")))
+		return
+	_ocr_env_status.set_status("环境准备完成，正在刷新状态…", "idle")
+	_update_ocr_env_buttons()
+	_request_ocr_environment()
+
+
+func _finish_ocr_environment_error(title: String, message: String) -> void:
+	_env_loading = false
+	_model_loading = false
+	_ocr_env_status.set_status("%s：%s" % [title, message], "error")
+	_ocr_env_detail.set_status("", "idle")
+	_update_ocr_env_buttons()
+
+
+func _update_ocr_env_buttons() -> void:
+	if _refresh_ocr_button == null or _prepare_ocr_button == null:
+		return
+	var busy := not _connected or _env_loading or _model_loading
+	_refresh_ocr_button.disabled = busy
+	_prepare_ocr_button.disabled = busy
 
 
 # ================================================================ 后端事件
@@ -1541,13 +1696,24 @@ func _on_backend_message(payload: Variant) -> void:
 			_on_config_data(msg)
 		JntProto.MSG_CONFIG_ERROR:
 			_on_config_error(msg)
+		JntProto.MSG_ENV_INFO:
+			_on_ocr_environment_info(msg)
 		JntProto.MSG_ACK:
 			_on_ack(msg)
 		JntProto.MSG_ERROR:
-			_on_backend_error(str(msg.get("message", "")))
+			_on_backend_error(msg)
 
 
-func _on_backend_error(message: String) -> void:
+func _on_backend_error(msg: Dictionary) -> void:
+	var message := str(msg.get("message", ""))
+	var error_id := int(msg.get("id", 0))
+	var cmd := str(msg.get("cmd", ""))
+	if _env_loading and (error_id == _env_request_id or cmd == JntProto.CMD_ENV_PROBE):
+		_finish_ocr_environment_error("环境探测失败", message)
+		return
+	if _model_loading and (error_id == _model_request_id or cmd == JntProto.CMD_MODEL_PREPARE):
+		_finish_ocr_environment_error("OCR 环境准备失败", message)
+		return
 	if _loading:
 		return
 	if _pending_kind == "api_test" or _pending_kind == "api_list":
@@ -1560,10 +1726,15 @@ func _on_backend_error(message: String) -> void:
 	_submitted_state = {}
 	_set_status("后端出错：%s" % _redacted_message(message), "error")
 	_update_buttons()
+	_refresh_dirty_indicator()
 
 
 func _on_ack(msg: Dictionary) -> void:
 	var ack_id := int(msg.get("id", 0))
+	var cmd := str(msg.get("cmd", ""))
+	if cmd == JntProto.CMD_MODEL_PREPARE or cmd == JntProto.CMD_MODEL_STATUS:
+		_on_ocr_environment_ack(msg, cmd)
+		return
 	if _pending_kind.is_empty() or ack_id != _pending_id:
 		return
 	var kind := _pending_kind
@@ -1590,6 +1761,7 @@ func _on_ack(msg: Dictionary) -> void:
 	_submitted_state = {}
 	_set_status("后端出错：%s" % _redacted_message(error), "error")
 	_update_buttons()
+	_refresh_dirty_indicator()
 
 
 func _on_api_test_ack(msg: Dictionary) -> void:
@@ -1683,6 +1855,7 @@ func _on_config_error(msg: Dictionary) -> void:
 	_recover_button.visible = true
 	_set_status("配置读取失败，等待你修复或恢复默认。", "error")
 	_update_buttons()
+	_refresh_dirty_indicator()
 
 
 func _on_recover_config() -> void:
@@ -1722,6 +1895,7 @@ func _on_config_data(msg: Dictionary) -> void:
 		# 与 API 操作无关的配置广播：保留 pending，等待对应 id 的 ack。
 		_apply_key_state(msg)
 		_update_buttons()
+		_refresh_dirty_indicator()
 		return
 	_pending_kind = ""
 	_pending_id = 0
@@ -1793,6 +1967,7 @@ func _on_config_data(msg: Dictionary) -> void:
 			_apply_config(msg)
 			_set_status("配置已在其他窗口更新", "idle")
 	_update_buttons()
+	_refresh_dirty_indicator()
 
 
 # ================================================================ 动作
@@ -1806,9 +1981,6 @@ func _on_save() -> void:
 	var model := _current_model()
 	if model.is_empty():
 		_set_status("模型名不能为空", "error")
-		return
-	if _base_url_edit.text.strip_edges().is_empty():
-		_set_status("API 地址不能为空", "error")
 		return
 	var total_concurrency := int(_max_concurrency_spin.value)
 	var model_limit := _model_total_concurrency_limit(model)
@@ -1835,7 +2007,7 @@ func _on_save() -> void:
 		"api": {
 			"provider": _current_provider_id(),
 			"protocol": _current_protocol_id(),
-			"base_url": _base_url_edit.text.strip_edges(),
+			"base_url": _api_base_url,
 			"model": model,
 			"temperature": float(_temp_spin.value),
 			"max_output_tokens": int(_max_tokens_spin.value),
@@ -1889,6 +2061,7 @@ func _on_save() -> void:
 		args["api_key"] = key
 	_pending_id = int(NetClient.send_command(JntProto.CMD_CONFIG_SET, args))
 	_update_buttons()
+	_refresh_dirty_indicator()
 
 
 func _on_save_key() -> void:
@@ -1984,6 +2157,7 @@ func _on_reset_hint_tokens() -> void:
 			_default_hint_tokens.get("copyright", []))
 	_hint_blank_edit.text = _hint_tokens_text(_default_hint_tokens.get("blank", []))
 	_set_status("已填入默认词库，点击「保存配置」后生效", "idle")
+	_refresh_dirty_indicator()
 
 
 func _on_restore() -> void:
@@ -2022,7 +2196,7 @@ func _api_request_args(model_name: String) -> Dictionary:
 	var args := {"api": {
 		"provider": _current_provider_id(),
 		"protocol": _current_protocol_id(),
-		"base_url": _base_url_edit.text.strip_edges(),
+		"base_url": _api_base_url,
 		"model": model_name,
 		"timeout_seconds": int(_timeout_spin.value),
 		"reasoning_mode": _combo_metadata(_reasoning_combo),
@@ -2040,9 +2214,6 @@ func _on_test_connection() -> void:
 	if not _connected:
 		_set_result("后端尚未连接，无法测试连接", "error")
 		return
-	if _base_url_edit.text.strip_edges().is_empty():
-		_set_result("API 地址不能为空", "error")
-		return
 	var model_name := _current_model()
 	if model_name.is_empty():
 		_set_result("模型名不能为空", "error")
@@ -2056,9 +2227,6 @@ func _on_list_models() -> void:
 		return
 	if not _connected:
 		_set_result("后端尚未连接，无法获取模型", "error")
-		return
-	if _base_url_edit.text.strip_edges().is_empty():
-		_set_result("API 地址不能为空", "error")
 		return
 	_start_api_command("api_list", JntProto.CMD_API_LIST_MODELS,
 			_api_request_args(_current_model()), "正在获取模型…")
@@ -2076,29 +2244,11 @@ func _start_api_command(kind: String, cmd: String, args: Dictionary, loading_tex
 func _set_result(text: String, tone: String) -> void:
 	if _result_label == null:
 		return
-	_result_label.text = text
-	match tone:
-		"ok":
-			_result_label.theme_type_variation = "StatusOk"
-		"warn":
-			_result_label.theme_type_variation = "StatusWarn"
-		"error":
-			_result_label.theme_type_variation = "StatusError"
-		_:
-			_result_label.theme_type_variation = "StatusIdle"
+	_result_label.set_status(text, tone)
 
 
 func _set_status(text: String, tone: String) -> void:
 	if _status == null:
 		return
-	_status.text = text
+	_status.set_status(text, tone)
 	_status.tooltip_text = text
-	match tone:
-		"ok":
-			_status.theme_type_variation = "StatusOk"
-		"warn":
-			_status.theme_type_variation = "StatusWarn"
-		"error":
-			_status.theme_type_variation = "StatusError"
-		_:
-			_status.theme_type_variation = "StatusIdle"

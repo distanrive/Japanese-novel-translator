@@ -5,9 +5,6 @@ extends RefCounted
 ## 主题在运行时由 ThemeManager autoload 调用 `build()` 后应用到根窗口，
 ## 因此这里与 ThemePalette 是唯二的样式来源，业务脚本不要 per-control 打补丁。
 
-const _TRANSPARENT := Color(0, 0, 0, 0)
-
-
 ## 构建全局主题（样式统一，颜色/字号/圆角全部来自 ThemePalette）。
 static func build() -> Theme:
 	var t := Theme.new()
@@ -54,7 +51,7 @@ static func _colors(t: Theme) -> void:
 	t.set_color("font_placeholder_color", "LineEdit", ThemePalette.TEXT_SEC)
 	t.set_color("font_selected_color", "LineEdit", ThemePalette.TEXT_ON_ACCENT)
 	t.set_color("caret_color", "LineEdit", ThemePalette.ACCENT)
-	t.set_color("selection_color", "LineEdit", Color(ThemePalette.ACCENT, 0.35))
+	t.set_color("selection_color", "LineEdit", ThemePalette.SELECTION_FILL)
 
 	t.set_color("font_color", "SpinBox", ThemePalette.TEXT)
 
@@ -72,15 +69,15 @@ static func _colors(t: Theme) -> void:
 	t.set_color("font_hovered_color", "ItemList", ThemePalette.TEXT)
 	t.set_color("font_selected_color", "ItemList", ThemePalette.TEXT)
 	t.set_color("font_hovered_selected_color", "ItemList", ThemePalette.TEXT)
-	t.set_color("guide_color", "ItemList", Color(ThemePalette.ACCENT, 0.25))
+	t.set_color("guide_color", "ItemList", ThemePalette.GUIDE_FILL)
 
 	t.set_color("font_color", "Tree", ThemePalette.TEXT)
 	t.set_color("font_hovered_color", "Tree", ThemePalette.TEXT)
 	t.set_color("font_selected_color", "Tree", ThemePalette.TEXT)
 	t.set_color("font_hovered_selected_color", "Tree", ThemePalette.TEXT)
 	t.set_color("title_button_color", "Tree", ThemePalette.TEXT)
-	t.set_color("guide_color", "Tree", Color(ThemePalette.ACCENT, 0.25))
-	t.set_color("relationship_line_color", "Tree", Color(ThemePalette.BORDER_STRONG, 0.8))
+	t.set_color("guide_color", "Tree", ThemePalette.GUIDE_FILL)
+	t.set_color("relationship_line_color", "Tree", ThemePalette.TREE_RELATION_LINE)
 
 	# Tab 页
 	for typ in ["TabBar", "TabContainer"]:
@@ -144,7 +141,7 @@ static func _styleboxes(t: Theme) -> void:
 	# 进度条
 	t.set_stylebox("background", "ProgressBar", _sb(ThemePalette.SURFACE_ALT, ThemePalette.BORDER,
 			ThemePalette.RADIUS_SM, 1))
-	t.set_stylebox("fill", "ProgressBar", _sb(ThemePalette.ACCENT, _TRANSPARENT, ThemePalette.RADIUS_SM, 0))
+	t.set_stylebox("fill", "ProgressBar", _sb(ThemePalette.ACCENT, ThemePalette.TRANSPARENT, ThemePalette.RADIUS_SM, 0))
 
 	# 面板 / 卡片
 	t.set_stylebox("panel", "PanelContainer", _sb(ThemePalette.SURFACE, ThemePalette.BORDER,
@@ -158,7 +155,7 @@ static func _styleboxes(t: Theme) -> void:
 	# 弹出菜单
 	t.set_stylebox("panel", "PopupMenu", _sb(ThemePalette.SURFACE, ThemePalette.BORDER,
 			ThemePalette.RADIUS_MD, 1, ThemePalette.PAD_POPUP, ThemePalette.PAD_POPUP))
-	t.set_stylebox("hover", "PopupMenu", _sb(ThemePalette.ACCENT_SOFT, _TRANSPARENT,
+	t.set_stylebox("hover", "PopupMenu", _sb(ThemePalette.ACCENT_SOFT, ThemePalette.TRANSPARENT,
 			ThemePalette.RADIUS_SM, 0, ThemePalette.PAD_POPUP, 3.0))
 
 	# 对话框
@@ -185,24 +182,24 @@ static func _styleboxes(t: Theme) -> void:
 	embed.content_margin_right = 10.0
 	embed.content_margin_bottom = 8.0
 	# 保留一点投影，否则对话框和浅色背景贴在一起分不出层次
-	embed.shadow_color = Color(0.0, 0.0, 0.0, 0.16)
+	embed.shadow_color = ThemePalette.DIALOG_SHADOW
 	embed.shadow_size = 10
 	t.set_stylebox("embedded_border", "Window", embed)
 	t.set_stylebox("embedded_unfocused_border", "Window", embed)
 	t.set_color("title_color", "Window", ThemePalette.TEXT)
-	t.set_color("title_outline_modulate", "Window", _TRANSPARENT)
+	t.set_color("title_outline_modulate", "Window", ThemePalette.TRANSPARENT)
 	t.set_font_size("title_font_size", "Window", ThemePalette.FONT_MD)
 	# 关闭按钮：引擎默认是「白色叉」，浅色标题栏上会看不见，必须换成深色图标
 	t.set_icon("close", "Window", _icon("close.svg"))
 	t.set_icon("close_pressed", "Window", _icon("close_pressed.svg"))
 
 	# 列表 / 树选中背景
-	var selected := _sb(ThemePalette.ACCENT_SOFT, _TRANSPARENT, ThemePalette.RADIUS_SM, 0)
+	var selected := _sb(ThemePalette.ACCENT_SOFT, ThemePalette.TRANSPARENT, ThemePalette.RADIUS_SM, 0)
 	for typ in ["ItemList", "Tree"]:
 		t.set_stylebox("selected", typ, selected)
 		t.set_stylebox("selected_focus", typ, selected)
-		t.set_stylebox("hovered_selected", typ, _sb(ThemePalette.ACCENT_SOFT_HOVER, _TRANSPARENT, ThemePalette.RADIUS_SM, 0))
-		t.set_stylebox("hovered_selected_focus", typ, _sb(ThemePalette.ACCENT_SOFT_HOVER, _TRANSPARENT, ThemePalette.RADIUS_SM, 0))
+		t.set_stylebox("hovered_selected", typ, _sb(ThemePalette.ACCENT_SOFT_HOVER, ThemePalette.TRANSPARENT, ThemePalette.RADIUS_SM, 0))
+		t.set_stylebox("hovered_selected_focus", typ, _sb(ThemePalette.ACCENT_SOFT_HOVER, ThemePalette.TRANSPARENT, ThemePalette.RADIUS_SM, 0))
 	t.set_stylebox("focus", "Tree", _outline(ThemePalette.ACCENT, ThemePalette.RADIUS_SM))
 	t.set_stylebox("focus", "ItemList", _outline(ThemePalette.ACCENT, ThemePalette.RADIUS_SM))
 
@@ -222,18 +219,18 @@ static func _styleboxes(t: Theme) -> void:
 	# 见 ThemePalette.SCROLLBAR_W 的注释。
 	var sb_pad := ThemePalette.SCROLLBAR_W * 0.5
 	t.set_stylebox("scroll", "ScrollBar",
-			_sb(ThemePalette.SURFACE_ALT, _TRANSPARENT, ThemePalette.RADIUS_SM, 0, sb_pad, sb_pad))
+			_sb(ThemePalette.SURFACE_ALT, ThemePalette.TRANSPARENT, ThemePalette.RADIUS_SM, 0, sb_pad, sb_pad))
 	t.set_stylebox("scroll_focus", "ScrollBar",
-			_sb(ThemePalette.SURFACE_ALT, _TRANSPARENT, ThemePalette.RADIUS_SM, 0, sb_pad, sb_pad))
+			_sb(ThemePalette.SURFACE_ALT, ThemePalette.TRANSPARENT, ThemePalette.RADIUS_SM, 0, sb_pad, sb_pad))
 	t.set_stylebox("grabber", "ScrollBar",
-			_sb(ThemePalette.BORDER_STRONG, _TRANSPARENT, ThemePalette.RADIUS_SM, 0, sb_pad, sb_pad))
+			_sb(ThemePalette.BORDER_STRONG, ThemePalette.TRANSPARENT, ThemePalette.RADIUS_SM, 0, sb_pad, sb_pad))
 	t.set_stylebox("grabber_highlight", "ScrollBar",
-			_sb(Color(0.62, 0.66, 0.71), _TRANSPARENT, ThemePalette.RADIUS_SM, 0, sb_pad, sb_pad))
+			_sb(ThemePalette.SCROLLBAR_GRABBER_HOVER, ThemePalette.TRANSPARENT, ThemePalette.RADIUS_SM, 0, sb_pad, sb_pad))
 	t.set_stylebox("grabber_pressed", "ScrollBar",
-			_sb(ThemePalette.ACCENT, _TRANSPARENT, ThemePalette.RADIUS_SM, 0, sb_pad, sb_pad))
+			_sb(ThemePalette.ACCENT, ThemePalette.TRANSPARENT, ThemePalette.RADIUS_SM, 0, sb_pad, sb_pad))
 
 	# 滑块：轨道（明显灰色，四周留白使杆变细）+ 可交互区
-	t.set_stylebox("slider", "Slider", _sb(Color(0.64, 0.68, 0.73), _TRANSPARENT, ThemePalette.RADIUS_SM, 0, 6.0, 6.0))
+	t.set_stylebox("slider", "Slider", _sb(ThemePalette.SLIDER_TRACK, ThemePalette.TRANSPARENT, ThemePalette.RADIUS_SM, 0, 6.0, 6.0))
 	t.set_stylebox("grabber_area", "Slider", StyleBoxEmpty.new())
 	t.set_stylebox("grabber_area_highlight", "Slider", StyleBoxEmpty.new())
 
@@ -258,7 +255,7 @@ static func _styleboxes(t: Theme) -> void:
 			ThemePalette.RADIUS_SM, 1, ThemePalette.PAD_INPUT_H, ThemePalette.PAD_INPUT_V))
 
 	# 分隔线
-	t.set_stylebox("separator", "Separator", _sb(ThemePalette.BORDER, _TRANSPARENT, 0, 0))
+	t.set_stylebox("separator", "Separator", _sb(ThemePalette.BORDER, ThemePalette.TRANSPARENT, 0, 0))
 
 
 # ---------- 图标 ----------
@@ -324,7 +321,7 @@ static func _constants(t: Theme) -> void:
 	t.set_constant("separation", "Separator", ThemePalette.SEP_SEPARATOR)
 
 	# 图标与文字间距（CheckBox/Radio 继承 Button）
-	t.set_constant("h_separation", "Button", 6)
+	t.set_constant("h_separation", "Button", ThemePalette.SEP_SMALL)
 
 	t.set_constant("h_separation", "ItemList", 6)
 	t.set_constant("v_separation", "ItemList", 2)
@@ -344,26 +341,7 @@ static func _constants(t: Theme) -> void:
 # ---------- 自定义控件类型 ----------
 
 static func _custom_types(t: Theme) -> void:
-	t.set_color("line_color", "TrendChart", ThemePalette.CHART_LINE)
-	t.set_color("background_color", "TrendChart", ThemePalette.CHART_BG)
-	t.set_color("grid_color", "TrendChart", ThemePalette.CHART_GRID)
-	t.set_color("axis_color", "TrendChart", ThemePalette.CHART_AXIS)
-	t.set_color("tick_text_color", "TrendChart", ThemePalette.CHART_TEXT)
-
-	t.set_color("on_color", "Switch", ThemePalette.SUCCESS)
-	t.set_color("off_color", "Switch", ThemePalette.BORDER_STRONG)
-	t.set_color("knob_color", "Switch", ThemePalette.SURFACE)
-
-	t.set_color("progress_color", "LongPressButton", Color(ThemePalette.ACCENT, 0.85))
-
-	# 数据表（DataTable）
-	t.set_color("header_bg_color", "DataTable", ThemePalette.SURFACE_ALT)
-	t.set_color("cell_bg_color", "DataTable", ThemePalette.SURFACE)
-	t.set_color("grid_color", "DataTable", ThemePalette.BORDER)
-	t.set_color("header_text_color", "DataTable", ThemePalette.TEXT)
-	t.set_color("text_color", "DataTable", ThemePalette.TEXT)
-
-	# 树状表格（TreeTable）：比 DataTable 多「选中底色 / 悬停底色 / 层级引导线」
+	# 树状表格（TreeTable）：自绘控件，主题颜色全部来自令牌。
 	t.set_color("header_bg_color", "TreeTable", ThemePalette.SURFACE_ALT)
 	t.set_color("cell_bg_color", "TreeTable", ThemePalette.SURFACE)
 	t.set_color("grid_color", "TreeTable", ThemePalette.BORDER)
@@ -372,33 +350,6 @@ static func _custom_types(t: Theme) -> void:
 	t.set_color("selected_bg_color", "TreeTable", ThemePalette.ACCENT_SOFT)
 	t.set_color("hover_bg_color", "TreeTable", ThemePalette.SURFACE_ALT)
 	t.set_color("guide_color", "TreeTable", ThemePalette.BORDER_STRONG)
-
-	# 环形进度条（CircularProgressBar）
-	t.set_color("track_color", "CircularProgressBar", ThemePalette.SURFACE_ALT)
-	t.set_color("progress_color", "CircularProgressBar", ThemePalette.ACCENT)
-	t.set_color("text_color", "CircularProgressBar", ThemePalette.TEXT)
-
-	# 多子图（MultiTrendChart）
-	t.set_color("background_color", "MultiTrendChart", ThemePalette.CHART_BG)
-	t.set_color("grid_color", "MultiTrendChart", ThemePalette.CHART_GRID)
-	t.set_color("axis_color", "MultiTrendChart", ThemePalette.CHART_AXIS)
-	t.set_color("tick_text_color", "MultiTrendChart", ThemePalette.CHART_TEXT)
-
-	# 分段指示灯（PartitionIndicator）
-	t.set_color("on_color", "PartitionIndicator", ThemePalette.ACCENT)
-	t.set_color("off_color", "PartitionIndicator", ThemePalette.SURFACE_ALT)
-	t.set_color("border_color", "PartitionIndicator", ThemePalette.BORDER)
-
-	# 伪彩强度图（IntensityMap）
-	t.set_color("background_color", "IntensityMap", ThemePalette.CHART_BG)
-	t.set_color("axis_color", "IntensityMap", ThemePalette.CHART_AXIS)
-	t.set_color("tick_text_color", "IntensityMap", ThemePalette.CHART_TEXT)
-	t.set_color("title_color", "IntensityMap", ThemePalette.TEXT)
-	t.set_color("hover_color", "IntensityMap", ThemePalette.ACCENT)
-	t.set_color("hover_text_color", "IntensityMap", ThemePalette.TEXT_ON_ACCENT)
-	t.set_font_size("tick_font_size", "IntensityMap", ThemePalette.FONT_XS)
-	t.set_font_size("label_font_size", "IntensityMap", ThemePalette.FONT_SM)
-	t.set_font_size("title_font_size", "IntensityMap", ThemePalette.FONT_MD)
 
 	# 滚动日志（LogView）：级别配色沿用状态色的语义令牌，不另起一套颜色
 	t.set_color("info_color", "LogView", ThemePalette.TEXT_SEC)
@@ -449,6 +400,7 @@ static func _type_variations(t: Theme) -> void:
 	_add_label_variation(t, "Caption", ThemePalette.TEXT_SEC, ThemePalette.FONT_XS)
 	# 带语义色的注释：表单里「留空则不改动」「已保存但解不开」这类提示需要
 	# 用颜色区分轻重，但字号仍是 Caption —— Status* 那组是 FONT_MD，套不上。
+	_add_label_variation(t, "CaptionOk", ThemePalette.SUCCESS, ThemePalette.FONT_XS)
 	_add_label_variation(t, "CaptionWarn", ThemePalette.WARNING, ThemePalette.FONT_XS)
 	_add_label_variation(t, "CaptionError", ThemePalette.DANGER, ThemePalette.FONT_XS)
 	_add_label_variation(t, "DropHint", ThemePalette.TEXT_SEC, ThemePalette.FONT_SM)
@@ -535,12 +487,12 @@ static func _add_button_variation(t: Theme, type_name: String,
 	t.set_color("font_pressed_color", type_name, text)
 	t.set_color("font_focus_color", type_name, text)
 	t.set_color("font_hover_pressed_color", type_name, text)
-	t.set_color("font_disabled_color", type_name, Color(text, 0.6))
+	t.set_color("font_disabled_color", type_name, Color(text, ThemePalette.DISABLED_TEXT_ALPHA))
 
-	var normal := _sb(bg, _TRANSPARENT, ThemePalette.RADIUS_SM, 0, pad_h, pad_v)
-	var hover := _sb(bg_hover, _TRANSPARENT, ThemePalette.RADIUS_SM, 0, pad_h, pad_v)
-	var pressed := _sb(bg_pressed, _TRANSPARENT, ThemePalette.RADIUS_SM, 0, pad_h, pad_v)
-	var disabled := _sb(Color(bg, 0.4), _TRANSPARENT, ThemePalette.RADIUS_SM, 0, pad_h, pad_v)
+	var normal := _sb(bg, ThemePalette.TRANSPARENT, ThemePalette.RADIUS_SM, 0, pad_h, pad_v)
+	var hover := _sb(bg_hover, ThemePalette.TRANSPARENT, ThemePalette.RADIUS_SM, 0, pad_h, pad_v)
+	var pressed := _sb(bg_pressed, ThemePalette.TRANSPARENT, ThemePalette.RADIUS_SM, 0, pad_h, pad_v)
+	var disabled := _sb(Color(bg, ThemePalette.DISABLED_FILL_ALPHA), ThemePalette.TRANSPARENT, ThemePalette.RADIUS_SM, 0, pad_h, pad_v)
 	_apply_button_styles(t, type_name, normal, hover, pressed, disabled,
 			_outline(bg, ThemePalette.RADIUS_SM))
 	t.set_stylebox("hover_pressed", type_name, pressed)
@@ -571,7 +523,7 @@ static func _add_capsule_variation(t: Theme) -> void:
 				ThemePalette.PAD_BUTTON_H, ThemePalette.PAD_BUTTON_V))
 
 
-## 单元格按钮（`CellButton`）：给 `DataTable` / `TreeTable` 的行内按钮用。
+## 单元格按钮（`CellButton`）：给 `TreeTable` 的行内按钮用。
 ##
 ## 它是 `Button` 的变体，所以**颜色全部继承普通按钮**（深浅、悬停、按下、禁用都一样），
 ## 这里只把内边距收窄 —— 普通按钮实测 32px 高，塞进表格行里会顶到分隔线。
@@ -610,10 +562,10 @@ static func _add_nav_variation(t: Theme) -> void:
 	var ph := ThemePalette.PAD_NAV_H
 	var pv := ThemePalette.PAD_NAV_V
 	var r := ThemePalette.RADIUS_SM
-	var empty := _sb(_TRANSPARENT, _TRANSPARENT, r, 0, ph, pv)
-	var hover := _sb(ThemePalette.SURFACE_ALT, _TRANSPARENT, r, 0, ph, pv)
-	var checked := _sb(ThemePalette.ACCENT_SOFT, _TRANSPARENT, r, 0, ph, pv)
-	var checked_hover := _sb(ThemePalette.ACCENT_SOFT_HOVER, _TRANSPARENT, r, 0, ph, pv)
+	var empty := _sb(ThemePalette.TRANSPARENT, ThemePalette.TRANSPARENT, r, 0, ph, pv)
+	var hover := _sb(ThemePalette.SURFACE_ALT, ThemePalette.TRANSPARENT, r, 0, ph, pv)
+	var checked := _sb(ThemePalette.ACCENT_SOFT, ThemePalette.TRANSPARENT, r, 0, ph, pv)
+	var checked_hover := _sb(ThemePalette.ACCENT_SOFT_HOVER, ThemePalette.TRANSPARENT, r, 0, ph, pv)
 	_apply_button_styles(t, "NavButton", empty, hover, checked, empty,
 			_outline(ThemePalette.ACCENT, r))
 	t.set_stylebox("hover_pressed", "NavButton", checked_hover)
@@ -646,9 +598,9 @@ static func _add_ghost_variation(t: Theme) -> void:
 	t.set_color("font_hover_pressed_color", "GhostButton", ThemePalette.ACCENT_PRESS)
 	t.set_color("font_disabled_color", "GhostButton", ThemePalette.TEXT_DIS)
 
-	var empty := _sb(_TRANSPARENT, _TRANSPARENT, ThemePalette.RADIUS_SM, 0,
+	var empty := _sb(ThemePalette.TRANSPARENT, ThemePalette.TRANSPARENT, ThemePalette.RADIUS_SM, 0,
 			ThemePalette.PAD_BUTTON_H, ThemePalette.PAD_BUTTON_V)
-	var hover := _sb(ThemePalette.ACCENT_SOFT, _TRANSPARENT, ThemePalette.RADIUS_SM, 0,
+	var hover := _sb(ThemePalette.ACCENT_SOFT, ThemePalette.TRANSPARENT, ThemePalette.RADIUS_SM, 0,
 			ThemePalette.PAD_BUTTON_H, ThemePalette.PAD_BUTTON_V)
 	_apply_button_styles(t, "GhostButton", empty, hover, hover, empty,
 			_outline(ThemePalette.ACCENT, ThemePalette.RADIUS_SM))
