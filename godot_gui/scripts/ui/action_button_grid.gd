@@ -8,8 +8,6 @@ extends Container
 ## 不再被拉伸到整栏。控件最小宽度超过槽位宽时才收到槽位宽度内。
 ## 按钮可用 meta "column_span" 指定 1–12 栏（例如更宽的按钮），默认使用当前档位。
 ## align_end 只在全部按钮能放进同一行时把整组靠右对齐；换行后仍从第一栏开始。
-## 带 meta "grid_leading" 的子控件（底栏状态文字）优先占左侧剩余栏位；放不下时
-## 独占一行，按钮在下一行继续按同一套 12 栏排列。
 
 @export var align_end := false
 
@@ -129,66 +127,6 @@ func _rows_for_children(children: Array[Control], base_span: int) -> Array:
 	return rows
 
 
-func _leading_child(children: Array[Control]) -> Control:
-	for child in children:
-		if child.has_meta("grid_leading"):
-			return child
-	return null
-
-
-func _rows_with_leading(children: Array[Control], base_span: int,
-		leading: Control) -> Array:
-	var actions: Array[Control] = []
-	for child in children:
-		if child != leading:
-			actions.append(child)
-	var spans: Array[int] = []
-	var total := 0
-	for child in actions:
-		var span := _span_for(child, base_span)
-		spans.append(span)
-		total += span
-	var rows: Array = []
-	if total <= 8:
-		var leading_span := 12 - total
-		var row: Array = [{
-			"control": leading,
-			"span": leading_span,
-			"column": 0,
-		}]
-		var column := leading_span
-		for index in range(actions.size()):
-			row.append({
-				"control": actions[index],
-				"span": spans[index],
-				"column": column,
-			})
-			column += spans[index]
-		rows.append(row)
-		return rows
-	rows.append([{
-		"control": leading,
-		"span": 12,
-		"column": 0,
-	}])
-	var action_row: Array = []
-	var cursor := 0
-	for index in range(actions.size()):
-		if cursor + spans[index] > 12:
-			rows.append(action_row)
-			action_row = []
-			cursor = 0
-		action_row.append({
-			"control": actions[index],
-			"span": spans[index],
-			"column": cursor,
-		})
-		cursor += spans[index]
-	if not action_row.is_empty():
-		rows.append(action_row)
-	return rows
-
-
 func _content_height(rows: Array) -> float:
 	if rows.is_empty():
 		return 0.0
@@ -212,12 +150,7 @@ func _get_minimum_size() -> Vector2:
 	if width <= 0.0:
 		width = ThemePalette.ACTION_GRID_SIX_MIN_W
 	var base_span := span_for_columns(columns_for_width(width))
-	var leading := _leading_child(children)
-	var rows: Array
-	if leading != null:
-		rows = _rows_with_leading(children, base_span, leading)
-	else:
-		rows = _rows_for_children(children, base_span)
+	var rows: Array = _rows_for_children(children, base_span)
 	return Vector2(0.0, _content_height(rows))
 
 
@@ -227,12 +160,7 @@ func _layout_children() -> void:
 		return
 	var gap := ThemePalette.ACTION_GRID_GAP
 	var column_width := maxf(0.0, (size.x - gap * 11.0) / 12.0)
-	var leading := _leading_child(children)
-	var rows: Array
-	if leading != null:
-		rows = _rows_with_leading(children, _default_span(), leading)
-	else:
-		rows = _rows_for_children(children, _default_span())
+	var rows: Array = _rows_for_children(children, _default_span())
 	var y := 0.0
 	for row in rows:
 		var row_height := 0.0
@@ -245,8 +173,6 @@ func _layout_children() -> void:
 			var span := int(item["span"])
 			var x := float(column) * (column_width + gap)
 			var cell_width := float(span) * column_width + float(span - 1) * gap
-			var width := cell_width
-			if not child.has_meta("grid_leading"):
-				width = minf(cell_width, child.get_combined_minimum_size().x)
+			var width := minf(cell_width, child.get_combined_minimum_size().x)
 			fit_child_in_rect(child, Rect2(x, y, width, row_height))
 		y += row_height + ThemePalette.ACTION_GRID_V_GAP

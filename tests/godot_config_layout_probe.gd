@@ -337,7 +337,7 @@ func _audit(page: Control, label: String) -> void:
 			_check(str(card.get_meta("config_card")) == EXPECTED_CARDS[index],
 					prefix + "card order or metadata changed")
 
-	# Fixed footer: compact actions start on 12-column lines and keep a fixed height.
+	# Fixed footer: status on the left, compact actions adjacent and right-aligned.
 	var actions: Dictionary = {}
 	for node in _with_meta(page, "config_action"):
 		actions[str(node.get_meta("config_action"))] = node
@@ -357,7 +357,7 @@ func _audit(page: Control, label: String) -> void:
 				prefix + "footer buttons are stretched beyond their content width")
 		_check(sr.end.x <= window.x + EPS and rr.position.x >= footer_rect.position.x - EPS,
 				prefix + "footer actions exceed footer bounds")
-		_audit_footer_grid(page, prefix)
+		_audit_footer_row(page, prefix)
 
 	# Shared 12-column form grids.
 	var grids: Array = _with_meta(page, "config_grid")
@@ -681,38 +681,42 @@ func _check_long_status(page: Control) -> void:
 	await _settle(2)
 
 
-func _audit_footer_grid(page: Control, prefix: String) -> void:
-	var grid: Control = _find_meta(page, "config_footer_actions")
-	if grid == null:
-		_fail(prefix + "footer action grid is missing")
+func _audit_footer_row(page: Control, prefix: String) -> void:
+	var row: Control = _find_meta(page, "config_footer_actions")
+	var footer: Control = _find_meta(page, "config_footer")
+	var restore: Button = page.get("_restore_button")
+	var save: Button = page.get("_save_button")
+	var status_area: Control = _find_meta(page, "config_footer_status_area")
+	if row == null or footer == null or restore == null or save == null:
+		_fail(prefix + "footer actions row is incomplete")
 		return
-	var rect := grid.get_global_rect()
-	var capacity := ActionButtonGrid.columns_for_width(rect.size.x)
-	var span := 12 / capacity
-	var gap := float(ThemePalette.ACTION_GRID_GAP)
-	var column_width := (rect.size.x - gap * 11.0) / 12.0
-	var actions: Array[Control] = []
-	for child in grid.get_children():
-		if child is Control and (child as Control).visible and not child.has_meta("grid_leading"):
-			actions.append(child as Control)
-	actions.sort_custom(func(a: Control, b: Control) -> bool:
-		return a.global_position.x < b.global_position.x)
-	_check(actions.size() == 2, prefix + "footer grid should have two actions")
-	_check(capacity in [2, 3, 4, 6],
-			prefix + "footer grid capacity must be 2/3/4/6, got %d" % capacity)
-	var total_span := actions.size() * span
-	var start_column := 0 if total_span > 8 else 12 - total_span
-	for index in range(actions.size()):
-		var action := actions[index]
-		var expected_x := rect.position.x + float(start_column + index * span) * (column_width + gap)
-		var cell_width := float(span) * column_width + float(span - 1) * gap
-		var expected_width := minf(cell_width, action.get_combined_minimum_size().x)
-		_check(absf(action.global_position.x - expected_x) <= EPS,
-				prefix + "footer action %d is off its 12-column left edge (grid=%s capacity=%d span=%d x=%.1f expected=%.1f)" % [
-						index, str(rect), capacity, span, action.global_position.x, expected_x])
-		_check(absf(action.size.x - expected_width) <= EPS,
-				prefix + "footer action %d width is not its content minimum: %.1f vs %.1f" % [
-						index, action.size.x, expected_width])
+	_check(row is HBoxContainer, prefix + "footer actions must be a plain HBox row")
+	_check(restore.get_parent() == row and save.get_parent() == row,
+			prefix + "footer actions do not belong to the footer HBox")
+	_check(restore.global_position.x < save.global_position.x
+			and _same_row(restore, save),
+			prefix + "footer actions are not side by side")
+	_check(absf(save.global_position.x - restore.get_global_rect().end.x
+			- ThemePalette.SEP_BOX) <= EPS,
+			prefix + "footer actions are not adjacent")
+	_check(absf(save.size.x - save.get_combined_minimum_size().x) <= EPS
+			and absf(restore.size.x - restore.get_combined_minimum_size().x) <= EPS,
+			prefix + "footer actions are stretched beyond their content width")
+	var inner_right := footer.get_global_rect().end.x - float(ThemePalette.PAD_PANEL)
+	_check(absf(save.get_global_rect().end.x - inner_right) <= EPS,
+			prefix + "save button is not right-aligned to the footer content edge: %.1f vs %.1f" % [
+					save.get_global_rect().end.x, inner_right])
+	if status_area != null:
+		_check((status_area.size_flags_horizontal & Control.SIZE_EXPAND) != 0,
+				prefix + "footer status area must consume the left remaining width")
+		_check(absf(restore.global_position.x
+				- status_area.get_global_rect().end.x
+				- ThemePalette.SEP_BOX) <= EPS,
+				prefix + "footer actions are not adjacent to the status area")
+	_check(not (row is ActionButtonGrid)
+			and not (restore.get_parent() is ActionButtonGrid)
+			and not (save.get_parent() is ActionButtonGrid),
+			prefix + "footer actions should not use the 12-column action grid")
 
 
 func _grid_by_name(page: Control, grid_name: String) -> FormGrid:

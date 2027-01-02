@@ -44,6 +44,11 @@ All notable changes to Japanese Novel Translator are recorded here. The root
 - **README screenshots.** Added exactly two GUI images to the README preview:
   one work-page screenshot (`assets/gui-work.png`) and one config-page
   screenshot (`assets/gui-config.png`).
+- **Right-aligned config footer actions.** The config footer status remains on
+  the left, while “恢复默认设置” and “保存配置” now keep their natural widths,
+  sit immediately adjacent and align to the right content edge without using
+  the 12-column action grid. The now-unused leading/grid-slot branch was
+  removed from `ActionButtonGrid`.
 - **OCR environment controls moved to Config.** The OCR settings card now
   shows the current environment/model status with refresh and
   “准备 OCR 环境与模型” actions. About is read-only and refreshes the

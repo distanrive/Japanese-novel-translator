@@ -119,7 +119,7 @@ var _prepare_ocr_button: ActionButton
 var _key_actions_row: HBoxContainer
 var _hint_actions_grid: ActionButtonGrid
 var _ocr_actions_row: HBoxContainer
-var _footer_actions_grid: ActionButtonGrid
+var _footer_actions_row: HBoxContainer
 var _recover_actions_grid: ActionButtonGrid
 var _env_loading := false
 var _model_loading := false
@@ -201,18 +201,19 @@ func _build_ui() -> void:
 	footer.set_meta("config_footer", true)
 	add_child(footer)
 
-	_footer_actions_grid = ActionButtonGrid.new()
-	_footer_actions_grid.set_meta("config_footer_actions", true)
-	footer.add_child(_footer_actions_grid)
+	_footer_actions_row = HBoxContainer.new()
+	_footer_actions_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_footer_actions_row.add_theme_constant_override("separation", ThemePalette.SEP_BOX)
+	_footer_actions_row.set_meta("config_footer_actions", true)
+	footer.add_child(_footer_actions_row)
 
 	# 左侧状态区同时保留“未保存修改”常驻标记与临时操作结果。
-	# 整块占底栏网格的前若干栏，右侧按钮仍从 12 栏左缘开始。
+	# 状态区吃掉剩余宽度，右侧“恢复默认设置/保存配置”按内容宽度靠右排列。
 	var footer_status := HBoxContainer.new()
 	footer_status.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	footer_status.add_theme_constant_override("separation", ThemePalette.SEP_BOX)
-	footer_status.set_meta("grid_leading", true)
 	footer_status.set_meta("config_footer_status_area", true)
-	_footer_actions_grid.add_child(footer_status)
+	_footer_actions_row.add_child(footer_status)
 
 	_dirty_label = StatusText.new(true, "", "idle")
 	_dirty_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
@@ -236,14 +237,14 @@ func _build_ui() -> void:
 	_restore_button.tooltip_text = "恢复为后端默认配置（已保存的 API Key 保留）"
 	_restore_button.set_meta("config_action", "restore")
 	_restore_button.pressed.connect(_on_restore)
-	_footer_actions_grid.add_child(_restore_button)
+	_footer_actions_row.add_child(_restore_button)
 
 	_save_button = ActionButton.new(
 			"保存配置", ActionButton.Role.PRIMARY, ActionButton.SizePreset.FOOTER)
 	_save_button.tooltip_text = "保存当前配置；如果 API Key 输入框非空，也会一并加密保存"
 	_save_button.set_meta("config_action", "save")
 	_save_button.pressed.connect(_on_save)
-	_footer_actions_grid.add_child(_save_button)
+	_footer_actions_row.add_child(_save_button)
 	_refresh_dirty_indicator()
 
 
