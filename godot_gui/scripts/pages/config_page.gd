@@ -8,6 +8,11 @@ extends MarginContainer
 const ConfigColumnLayout := preload("res://scripts/ui/config_layout_column.gd")
 const MODEL_ITEMS := ["deepseek-flash", "deepseek-v4-pro"]
 const MODEL_CUSTOM := "自定义…"
+const MODEL_MAX_TOTAL_CONCURRENCY := {
+	"deepseek-flash": 2000,
+	"deepseek-v4-pro": 400,
+}
+const DEFAULT_MAX_TOTAL_CONCURRENCY := 256
 const DEFAULT_PROVIDER_ID := "deepseek"
 const DEFAULT_PROTOCOL_ID := "openai_chat"
 const REASONING_ITEMS := [
@@ -52,6 +57,7 @@ var _models_button: Button
 var _result_label: Label
 var _temp_spin: SpinBox
 var _max_tokens_spin: SpinBox
+var _max_concurrency_spin: SpinBox
 var _timeout_spin: SpinBox
 var _retries_spin: SpinBox
 var _max_retry_wait_spin: SpinBox
@@ -381,10 +387,16 @@ func _build_api_group() -> TitledGroup:
 
 	_temp_spin = _spin(0.0, 2.0, 0.05)
 	_max_tokens_spin = _spin(256, 65536, 256)
+	_max_concurrency_spin = _spin(
+			1, float(MODEL_MAX_TOTAL_CONCURRENCY["deepseek-flash"]), 1)
 	_timeout_spin = _spin(15, 3600, 15)
 	_retries_spin = _spin(0, 10, 1)
 	_max_retry_wait_spin = _spin(0, 3600, 5)
 	box.add_child(_metric_grid([
+		_grid_field("总最大并发数", _max_concurrency_spin,
+				"所有书本、所有 API 阶段合计同时在途的请求上限。默认 256；"
+				+ "deepseek-flash 最大 2000，deepseek-v4-pro 最大 400；"
+				+ "必须严格大于翻译并发数和合并并发数。"),
 		_grid_field("温度", _temp_spin,
 				"翻译采样温度（0–2）。思考模式（默认）下 DeepSeek 会忽略该参数；仅在关闭思考时生效。"),
 		_grid_field("最大输出", _max_tokens_spin,
@@ -1139,6 +1151,7 @@ func _on_model_selected(index: int) -> void:
 	_model_custom.visible = custom
 	if custom:
 		_model_custom.grab_focus()
+	_update_total_concurrency_limit()
 
 
 func _current_model() -> String:
@@ -1148,6 +1161,27 @@ func _current_model() -> String:
 	if text == MODEL_CUSTOM:
 		return _model_custom.text.strip_edges()
 	return text
+
+
+func _model_total_concurrency_limit(model: String) -> int:
+	if MODEL_MAX_TOTAL_CONCURRENCY.has(model):
+		return int(MODEL_MAX_TOTAL_CONCURRENCY[model])
+	# Unknown/custom names are normalized to the default flash model on save.
+	return int(MODEL_MAX_TOTAL_CONCURRENCY["deepseek-flash"])
+
+
+func _update_total_concurrency_limit(clamp_value: bool = true) -> void:
+	if _max_concurrency_spin == null:
+		return
+	var model := _current_model()
+	var limit := _model_total_concurrency_limit(model)
+	_max_concurrency_spin.max_value = float(limit)
+	if clamp_value and _max_concurrency_spin.value > float(limit):
+		_max_concurrency_spin.value = float(limit)
+	_max_concurrency_spin.tooltip_text = (
+		"所有书本、所有 API 阶段合计同时在途的请求上限（默认 256）。"
+		+ "当前模型 %s 的上限为 %d；必须严格大于翻译并发数和合并并发数。"
+		% [model if not model.is_empty() else "未知", limit])
 
 
 # ================================================================ 读写
@@ -1241,6 +1275,7 @@ func _form_state() -> Dictionary:
 		"api.model": _current_model(),
 		"api.temperature": _temp_spin.value,
 		"api.max_output_tokens": int(_max_tokens_spin.value),
+		"api.max_concurrency": int(_max_concurrency_spin.value),
 		"api.timeout_seconds": int(_timeout_spin.value),
 		"api.retries": int(_retries_spin.value),
 		"api.max_retry_wait_seconds": int(_max_retry_wait_spin.value),
@@ -1314,6 +1349,9 @@ func _apply_config(msg: Dictionary) -> void:
 	if model_value.is_empty():
 		model_value = str(MODEL_ITEMS[0])
 	_setup_model_combo(model_value)
+	_max_concurrency_spin.value = float(
+			api.get("max_concurrency", DEFAULT_MAX_TOTAL_CONCURRENCY))
+	_update_total_concurrency_limit(false)
 	_temp_spin.value = float(api.get("temperature", 0.35))
 	_max_tokens_spin.value = float(api.get("max_output_tokens", 65536))
 	_timeout_spin.value = float(api.get("timeout_seconds", 180))
@@ -1603,6 +1641,7 @@ func _on_api_list_ack(msg: Dictionary) -> void:
 		var was_custom := _is_custom_model_selected()
 		var current := _current_model()
 		_setup_model_combo(current, was_custom and not model_ids.has(current))
+		_update_total_concurrency_limit()
 	_finish_api_pending("已获取 %d 个模型" % model_ids.size(), "ok")
 
 
@@ -1771,6 +1810,20 @@ func _on_save() -> void:
 	if _base_url_edit.text.strip_edges().is_empty():
 		_set_status("API 地址不能为空", "error")
 		return
+	var total_concurrency := int(_max_concurrency_spin.value)
+	var model_limit := _model_total_concurrency_limit(model)
+	if total_concurrency > model_limit:
+		_set_status(
+				"总最大并发数不能超过当前模型上限 %d" % model_limit, "error")
+		return
+	var single_book_concurrency := maxi(
+			int(_translation_concurrency_spin.value),
+			int(_merge_concurrency_spin.value))
+	if total_concurrency <= single_book_concurrency:
+		_set_status(
+				"总最大并发数必须大于翻译/合并单书并发（至少 %d）"
+				% (single_book_concurrency + 1), "error")
+		return
 	var key := _key_edit.text.strip_edges()
 	_save_includes_key = not key.is_empty()
 	_pending_kind = "save"
@@ -1786,6 +1839,7 @@ func _on_save() -> void:
 			"model": model,
 			"temperature": float(_temp_spin.value),
 			"max_output_tokens": int(_max_tokens_spin.value),
+			"max_concurrency": int(_max_concurrency_spin.value),
 			"timeout_seconds": int(_timeout_spin.value),
 			"retries": int(_retries_spin.value),
 			"max_retry_wait_seconds": int(_max_retry_wait_spin.value),

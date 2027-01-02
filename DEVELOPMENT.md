@@ -5,9 +5,10 @@
 ## 1. 架构概览
 
 - **桌面界面**：Godot 4.7 工程 `godot_gui/`。入口场景 `scenes/app.tscn`，页面在 `scripts/pages/`，主题与控件在 `scripts/theme/`、`scripts/ui/`。
-- **本地后端**：`godot_gui/backend/main.py`，通过本机 WebSocket（默认 `127.0.0.1:8765`）接收前端命令，持有配置与 DPAPI 密钥，串行排队作业，并为每个文件夹启动一个 `novel_translator.godot_worker` 子进程。
+- **本地后端**：`godot_gui/backend/main.py`，通过本机 WebSocket（默认 `127.0.0.1:8765`）接收前端命令，持有配置与 DPAPI 密钥，按 OCR 整理完成接续队列，并为每个文件夹启动一个 `novel_translator.godot_worker` 子进程。
 - **核心流水线**：`novel_translator/pipeline.py` 的 `run_pipeline()`，依次执行图片扫描、OCR、质量检查、文本清理与段落重建、自动术语表、翻译、可选段落合并和 Markdown 导出。
 - **本地 OCR**：`novel_translator/ndlocr48_engine.py`、`ndlocr48_worker.py`、`ocr48_runtime.py`。检测/版面/读序来自 NDLOCR-Lite，文本行识别来自 48px AR 模型；两者运行在独立的 `.cache/ndlocr48-venv` 中。
+- **全局请求并发**：`novel_translator/concurrency.py`。GUI 后端运行本机回环 permit 协调器，每个 worker 的 API 客户端在每次 HTTP 请求前申请一个总并发名额、请求结束或异常时释放；CLI 使用同进程共享的信号量。工作进程退出时连接关闭，自动归还名额。
 - **命令行**：`main.py` → `novel_translator/cli.py`。
 
 主环境只保留 httpx、Pillow、python-dotenv、numpy、websockets 等最小依赖；PyTorch、ONNX Runtime、NDLOCR-Lite、48px 权重都在独立 OCR 环境与缓存中。
@@ -45,7 +46,7 @@
         同时生成日文与中文 Markdown、插图资源、报告与机器译文快照。
 ```
 
-阶段之间仍按书串行。单个任务内的并发只发生在 OCR 共享模型的页面 lane、翻译分块级和段落合并批次级；不同文件夹在 GUI/CLI 中仍由后端串行排队。
+单本书内部的阶段仍依次串行。跨书时，同一时刻最多一本书处于 OCR 与文本整理；它完成整理后，下一本可开始 OCR，前一本继续术语表、翻译、合并与导出（GUI 队列默认行为，无开关）。单个任务内的并发仍发生在 OCR 共享模型的页面 lane、翻译分块级和段落合并批次级；CLI 仍一次只处理一个文件夹。
 
 ## 3. OCR 子系统
 
@@ -88,6 +89,16 @@
 - **缓存兼容与技术边界**：共享拓扑只改变调度，不改变每页输入、模型、48px 参数、读序、缓存格式或 `ocr_signature`。不再支持旧的多完整 worker 池；`ocr.lanes` 大于 2 会被归一化到 2。不先拆“1 检测 + N 识别”，不允许 worker 直接写 manifest/raw，不支持多个独立程序实例写同一输出目录。
 - **已知限制**：主模型/缓存仍是一套；lane=2 期间检测和识别线程会争用 CPU，通常收益 14%–18% 但仍需按机器验证。显存/内存不足时用 lane=1；不修改 48px 算法或 `beams` 来换并行。
 
+### 3.4 多书接续（GUI 队列）
+
+- **默认行为**：多书接续本身不需要额外配置项、CLI 参数或 GUI 开关，`CONFIG_SCHEMA_VERSION` 保持 6。后端 `JobManager` 只有一个 OCR 槽位；等待中的书留在原队列，只有槽位空闲时才启动下一本。
+- **交接点**：`run_pipeline()` 在完成 OCR、质量检查和文本整理、写出 `work/document.json` 后调用 `ocr_organized_callback`；`godot_worker` 将其转成 `@@JNT_EVENT@@ {"kind":"ocr_organized"}` 行。后端收到该事件后释放 OCR 槽位并启动队首下一本；当前 worker 继续术语表、翻译、段落合并与导出。该事件在解析提前失败（例如严格质量门禁）时不会发出。
+- **幂等与失败隔离**：每个 `Job` 用 `ocr_handoff_done` 记录一次交接。已交接的前书之后结束不会影响当前 OCR 槽位；未交接就失败、取消或退出时，`_finish_job`/任务收尾会释放槽位，让下一本继续。取消排队中的书会从队列移除，不会在之后启动。
+- **可重叠范围**：同一时刻只有一本书在 OCR/文本整理，所以只有一个 OCR 模型进程。多本已交接的书各自是独立 worker 进程，后续流程可同时继续；若前一本仍在翻译而后一本又完成整理，再下一本也会接续 OCR。因此同时存在的后续流程数不超过队列长度。各书的翻译/合并并发设置继续按书生效，但所有书本、翻译、合并与术语表/Search 的 HTTP 请求都受 `api.max_concurrency` 的共享总上限约束（见 §5.2）；parse-only/export-only 任务不计入总池。
+- **停止语义**：停止只终止对应书的 worker，不影响其他已接续的书；`stop_all` 先取消排队任务，再终止所有活动任务，避免槽位释放时误启动新书。应用退出时 `shutdown()` 等待全部任务收尾。
+- **界面进度归属**：每个文件夹分别保存 OCR / 翻译 / 合并三条进度。工作页选中某一行时只显示该文件夹的进度，其他文件夹的更新不会移动进度条；未选中时跟随最近更新的任务。切换选中行会显示该行此前累计的进度；重新开始、取消或失败会重置该行的阶段进度。
+- **边界**：CLI 不提供多书队列；没有 OCR 进程间锁，仍要求一个后端实例独占输出目录。单本书内部的阶段顺序、OCR lane、翻译/合并、缓存和报告格式均未改。
+
 ## 4. 日志与进度
 
 ### 4.1 `Reporter`
@@ -122,7 +133,8 @@ reporter.progress(phase, current, total, message)
 
 - 后端把 worker 的 `progress` 事件按阶段换算为任务总进度（`_phase_percent`，列表百分比不变），并在 `job_progress` 中广播 `phase`、`percent`、`phase_percent`、`message`。`phase_percent` 是该阶段 `current/total` 的 0–100，独立于总进度。
 - 工作页的“进度”列继续显示总百分比与 tooltip；日志区上方只有 3 条阶段进度条：OCR、翻译、合并。当前阶段使用 `phase_percent`，先前阶段标记为完成，后续阶段置空；准备、整理、术语表、导出阶段不显示进度条。段落合并使用独立的 `merge` 阶段和合并进度条（总进度映射仍保持 94%），不会刷新翻译进度条。
-- 任务成功时只把本次实际进入过的长阶段标记完成（例如仅解析时术语表/翻译保持未运行）；取消/失败/断开/清空或下一个排队任务在首个 `progress` 前失败时复位，避免残留上一个任务的结果。其他界面改版（主题、配色、配置页分栏等）不在 2.3.0 范围内。
+- 三个阶段进度按文件夹独立保存在 `_files[path].stage_state`。选中表格行时（`TreeTable.item_selected`）阶段条只渲染该文件夹的进度；其他文件夹的更新只写各自的 `stage_state`。未选中任何行时跟随最近一次阶段更新；取消选中会回到该视图。切换选中行会显示该行此前累计的进度。
+- 任务成功时只把本次实际进入过的长阶段标记完成（例如仅解析时翻译/合并保持“未运行”）；取消/失败会重置该任务的阶段进度，重新排队会重置该任务。连接断开只重置当时仍在进行中的任务，已完成的选中任务保留其最终进度。其他界面改版（主题、配色、配置页分栏等）不在本轮范围内。
 
 ## 5. 翻译、提示词与校验
 
@@ -148,6 +160,9 @@ reporter.progress(phase, current, total, message)
 ### 5.2 并发与缓存
 
 - `translation.concurrency`（默认 64，1–256）控制书内分块并发；调用线程只提交各分块互不重叠的 `block.translated`，报告按原分块顺序重建。
+- `api.max_concurrency`（默认 **256**）控制所有书本、所有 API 阶段合计的同时在途 HTTP 请求数：主翻译、段落合并、自动术语表/Search 共用一个总池。上限随主模型变化：`deepseek-flash` 2000，`deepseek-v4-pro` 400；且必须严格大于 `translation.concurrency` 和 `paragraph_merge.concurrency`。`AppConfig.normalize()` 校验并抛出 `ConfigError`，CLI、后端 `config_set`、保存和 GUI 保存前同样检查；GUI 切换模型时把超出新上限的数值压到新上限。OCR 页面并发仍由 `ocr.lanes` 独立控制，不计入 API 总池。
+- **共享协调器**：GUI 后端 `serve()` 启动 `ConcurrencyCoordinator`，通过仅本机回环的临时端口与随机令牌向 worker 传递环境变量（不写配置/快照/日志）。每个 `Job` 在入队时冻结 `api.max_concurrency`；`ocr_organized` 时将 API 任务加入总池，多个 API 任务的生效额度取它们快照中的最小值，任务结束时移除。worker 的 `ApiClient` 每次 `_request` 通过一个租约连接申请名额；成功、HTTP 失败、超时或重试等待都会释放，进程被杀也会因连接断开自动归还。协调器不可用时按可重试的 `concurrency` 类 `ApiError` 报错，不会静默绕过。CLI 单进程使用同一上限的本地共享 limiter。
+- **边界**：总池的上限按主模型 `api.model` 计算；段落合并使用第二模型时仍与主翻译共用同一个总池和上限。协调器只限制任务 worker 的 API 请求，不限制界面手动“测试连接/获取模型”的单次请求。
 - 相同分块指纹的并发请求按指纹串行并共享首个成功/失败结果；多个分块失败时按最小分块索引抛出，其余失败写入日志。
 - `TranslationCache` 使用 `check_same_thread=False` 的 SQLite 连接并加锁；`ApiClient` 的计数、usage、重试统计与日志回调加锁。
 - 缓存指纹包含源文、命中的术语表、模型、提示词内容与 hash、人物资料 hash、上下文段落数、思考档位等；命中缓存不发起 API 请求。
@@ -193,6 +208,7 @@ reporter.progress(phase, current, total, message)
     "model": "deepseek-flash",
     "temperature": 0.35,
     "max_output_tokens": 65536,
+    "max_concurrency": 256,
     "timeout_seconds": 180,
     "retries": 3,
     "max_retry_wait_seconds": 60,
@@ -249,7 +265,7 @@ reporter.progress(phase, current, total, message)
 说明：
 
 - `api_key_encrypted` / `api.api_keys_encrypted` 由 GUI 用 DPAPI 写入，不是人工填写字段；不要手动把明文 Key 写进 JSON。
-- `api.provider`/`api.protocol` 恒为 `deepseek`/`openai_chat`；`api.model` 仅 `deepseek-flash` / `deepseek-v4-pro`；`api.reasoning_mode` 为 `off/low/high/max`（默认 `max`），同时控制主翻译与自动术语表；`api.reasoning_budget_tokens` 恒为 0（兼容旧报告字段）。
+- `api.provider`/`api.protocol` 恒为 `deepseek`/`openai_chat`；`api.model` 仅 `deepseek-flash` / `deepseek-v4-pro`；`api.reasoning_mode` 为 `off/low/high/max`（默认 `max`），同时控制主翻译与自动术语表；`api.reasoning_budget_tokens` 恒为 0（兼容旧报告字段）。`api.max_concurrency` 默认 256，flash 最大 2000、pro 最大 400，且必须严格大于翻译/合并并发；不满足时加载/保存返回 `ConfigError`（加载失败会先备份配置）。
 - `ocr` 只保留 `backend`（固定 `ndlocr48`）、`ndlocr48_python`、`ndlocr48_device`、`lanes`（1–2，默认 1）与质量/报告字段 `confidence_threshold` / `text_ratio_threshold` / `min_reference_chars` / `strip_ruby` / `ruby_width_ratio` / `strict_gate`。修改 `strip_ruby`/`ruby_width_ratio` 目前不会刷新已缓存页的质量指标（已知缺陷，默认流程不触发；调整前请先了解这一点或先清空对应 OCR 缓存）。
 - `translation.concurrency` 与 `paragraph_merge.concurrency` 允许 1–256；1 为串行。`paragraph_merge.reasoning_mode` 默认 `high`，显式 `off/low/max` 保留。段落合并输出上限沿用 `api.max_output_tokens`。
 - `runtime.log_keep` 为每类日志保留的份数（含当前文件；0 不保留历史）。
@@ -295,6 +311,7 @@ reporter.progress(phase, current, total, message)
 --model deepseek-flash|deepseek-v4-pro
 --reasoning-mode off|low|high|max
 --translation-concurrency N  主翻译并发（1–256，默认 64）
+--max-concurrency N        所有书本/所有 API 阶段总并发（默认 256；flash 最大 2000，pro 最大 400；须大于单书翻译/合并并发）
 --strict                   严格 OCR 质量检查
 --glossary FILE            本书术语表
 --series-glossary FILE     系列术语表（本书覆盖未锁定项）
@@ -361,12 +378,12 @@ reporter.progress(phase, current, total, message)
 
 ## 10. Godot UI 与后端协议
 
-- 工作页：拖放/添加文件夹 → TreeTable 队列 → 批量操作与运行选项 → 阶段进度条 + 日志。表格支持整行悬停/选中与行内动作；后端严格串行处理文件夹。
+- 工作页：拖放/添加文件夹 → TreeTable 队列 → 批量操作与运行选项 → 阶段进度条 + 日志。表格支持整行悬停/选中与行内动作；后端默认按 OCR 整理完成接续：一本书完成 OCR/文本整理后，下一本开始 OCR，前一本继续后续流程。三个阶段进度条按文件夹分别保存，选中某行时显示该文件夹的进度，未选中时跟随最近更新的任务；队列表格按书显示状态和总进度。
 - 配置页：五张卡片（API、文件名过滤词库、OCR、翻译、段落合并），固定底部保存栏。`scripts/ui/config_layout_column.gd` 约束居中列与滚动条槽；`tests/godot_config_layout_probe.gd` 是离线几何探针（当前预期 5 个数值网格）。修改布局后应重跑 `tests.test_godot_ui`。
 - 关于页：显示后端环境、OCR 版本/校验状态，并提供准备 OCR 环境的入口；环境探测异步加载。
 - 通信：`scripts/autoload/net_client.gd` ↔ `godot_gui/backend/main.py`，JSON 命令与事件。认证使用每次运行生成的 256-bit 令牌：后端发 `auth_challenge`，前端回 nonce 与 HMAC 证明；令牌/nonce/proof 不进入命令行、配置、日志或 URL。后端监听 `127.0.0.1`，`--dev-no-auth` 仅供显式本地调试。
 - 后端配置白名单 `_CONFIG_SCHEMA` 包含 `ocr.lanes`；`config_set` 只更新前端提交的字段。API Key 有独立命令并只以密文回传状态。
-- 作业：每次 `job_start` 冻结一份不含密文的配置快照；后端为任务启动 `novel_translator.godot_worker`，worker 以 `EVENT_PREFIX` JSON 行输出 log/progress/error/result 事件。日志级别由 pipeline 传出的真实 INFO/WARN/ERROR 决定；DEBUG 与明细日志不发送给 GUI。
+- 作业：每次 `job_start` 冻结一份不含密文的配置快照；后端为任务启动 `novel_translator.godot_worker`，worker 以 `EVENT_PREFIX` JSON 行输出 log/progress/ocr_organized/error/result 事件。`ocr_organized` 是书间接续信号，不直接广播给前端；其余事件仍按 `path` 归属到对应书本。日志级别由 pipeline 传出的真实 INFO/WARN/ERROR 决定；DEBUG 与明细日志不发送给 GUI。
 - `BackendLauncher` 负责探测 Python、自动拉起后端、在最后一个前端退出时收尾；`run_gui.bat` 在缺少 Godot 导入缓存时先自动导入资源。`.godot/` 是 Godot 导入缓存，不能删除。
 - 配置带顶层 `schema_version`（当前 6）；损坏 JSON、字段类型错误、未知字段/不支持的版本会先备份为 `config.json.bak.<UTC 时间戳>` 并返回 `ConfigError`/`config_error`，不会静默用默认值覆盖。
 
@@ -388,7 +405,7 @@ uv lock --check
 ```
 
 - 测试全部离线：使用 `127.0.0.1` 假 HTTP、假 OCR/翻译/术语表客户端；不访问外部网络、不调用真实 DeepSeek/Search/OCR、不加载真实 GPU/OCR 模型、不读取真实 `config.json`。
-- 覆盖：配置与 DPAPI、图片扫描与清单缓存、OCR 读序/振假名/质量、共享 OCR engine 的多请求 ID 路由/乱序响应、页面 lane 重叠与 lane=1 串行、失败/取消/致命错误/续跑边界、文本清理与段落重建、提示词与确定性审计、自动术语表、DeepSeek 请求与重试、翻译分块/合并批次并发与缓存线程安全、日志分层/级别/敏感明细隔离、阶段复用与故障隔离、Godot UI 契约与无头冒烟、WebSocket 后端协议等。
+- 覆盖：配置与 DPAPI、图片扫描与清单缓存、OCR 读序/振假名/质量、共享 OCR engine 的多请求 ID 路由/乱序响应、页面 lane 重叠与 lane=1 串行、OCR 整理完成回调的触发点、多书接续的槽位交接/重复事件/取消排队/失败释放、全局总并发的本地 limiter/回环协调器/等待释放与取消/API 客户端租约、flash/pro 上限与“严格大于单书并发”的配置/CLI/后端校验、失败/取消/致命错误/续跑边界、文本清理与段落重建、提示词与确定性审计、自动术语表、DeepSeek 请求与重试、翻译分块/合并批次并发与缓存线程安全、日志分层/级别/敏感明细隔离、阶段复用与故障隔离、Godot UI 契约与无头冒烟、WebSocket 后端协议等。
 - 无 OpenCV 的主环境会按设计跳过 1 项 48px 裁切测试。当前测试数量会在每次发版时同步到 CHANGELOG；以实际运行结果为准。
 - 本地只保留测试，不要求 GitHub Actions workflow。
 

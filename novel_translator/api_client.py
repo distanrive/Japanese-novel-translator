@@ -8,6 +8,7 @@ Anthropic Messages and Google Gemini.
 
 from __future__ import annotations
 
+import contextlib
 import random
 import re
 import threading
@@ -34,6 +35,7 @@ from .config import (
     AppConfig,
     resolve_api_key,
 )
+from .concurrency import ConcurrencyLimitError, make_request_limiter
 from .errors import ApiError, PipelineCancelled, ResponseTruncated
 from .reasoning import (
     DEFAULT_REASONING_MODE,
@@ -448,6 +450,7 @@ class ApiClient:
         max_retry_wait_seconds: int | float = 60,
         stop_event: threading.Event | None = None,
         on_log: LogCallback | None = None,
+        limiter: Any | None = None,
     ) -> None:
         import httpx
 
@@ -472,6 +475,7 @@ class ApiClient:
         )
         self.stop_event = stop_event
         self.on_log = on_log
+        self._limiter = limiter
         # A single client is shared by concurrent translation chunks.  httpx's
         # Client is safe to use from multiple threads; keep the mutable
         # counters and callback delivery serialized as well.
@@ -524,6 +528,7 @@ class ApiClient:
             max_retry_wait_seconds=api.max_retry_wait_seconds,
             stop_event=stop_event,
             on_log=on_log,
+            limiter=make_request_limiter(int(api.max_concurrency)),
         )
 
     # ------------------------------------------------------------ logging/redaction
@@ -793,13 +798,29 @@ class ApiClient:
     ) -> Any:
         httpx = self._httpx
         try:
-            response = self._client.request(
-                method,
-                url,
-                json=body,
-                params=params,
-                headers=self._headers() if headers is None else headers,
+            limiter_slot = (
+                self._limiter.acquire(self.stop_event)
+                if self._limiter is not None
+                else contextlib.nullcontext()
             )
+            with limiter_slot:
+                response = self._client.request(
+                    method,
+                    url,
+                    json=body,
+                    params=params,
+                    headers=self._headers() if headers is None else headers,
+                )
+        except PipelineCancelled:
+            raise
+        except ConcurrencyLimitError as exc:
+            raise ApiError(
+                f"总并发协调器不可用：{self._redact(exc)}",
+                kind="concurrency",
+                retryable=True,
+                provider=self.provider,
+                protocol=self.protocol,
+            ) from exc
         except httpx.TimeoutException as exc:
             raise ApiError(
                 f"{self.label} API 请求超时（{self.timeout_seconds} 秒）："

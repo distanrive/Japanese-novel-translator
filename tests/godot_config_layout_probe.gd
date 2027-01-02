@@ -78,6 +78,23 @@ func _run() -> void:
 	root.size = WIDE
 	await _settle(10)
 	await _audit(page, "wide_resized_back")
+
+	# Model-dependent total-concurrency ceiling (flash 2000 / pro 400): switching
+	# models lowers the SpinBox maximum and clamps an out-of-range value.
+	var total_spin: SpinBox = page.get("_max_concurrency_spin")
+	page.call("_setup_model_combo", "deepseek-flash")
+	total_spin.value = 1500.0
+	page.call("_update_total_concurrency_limit")
+	_check(is_equal_approx(total_spin.max_value, 2000.0),
+			"flash total concurrency maximum should be 2000")
+	_check(is_equal_approx(total_spin.value, 1500.0),
+			"valid flash total concurrency was clamped")
+	page.call("_setup_model_combo", "deepseek-v4-pro")
+	page.call("_update_total_concurrency_limit")
+	_check(is_equal_approx(total_spin.max_value, 400.0),
+			"pro total concurrency maximum should be 400")
+	_check(is_equal_approx(total_spin.value, 400.0),
+			"pro model switch did not clamp total concurrency")
 	_finish()
 
 

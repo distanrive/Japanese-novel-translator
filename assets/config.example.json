@@ -7,6 +7,7 @@
     "model": "deepseek-flash",
     "temperature": 0.35,
     "max_output_tokens": 65536,
+    "max_concurrency": 256,
     "timeout_seconds": 180,
     "retries": 3,
     "max_retry_wait_seconds": 60,

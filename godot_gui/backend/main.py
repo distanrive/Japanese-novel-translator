@@ -2,7 +2,10 @@
 
 The Godot frontend and this process talk JSON over a local WebSocket.  This
 process owns config.json (including the DPAPI-encrypted API key), queues book
-folders and runs at most one pipeline worker subprocess at a time.  Workers
+folders and overlaps books at the OCR/cleanup boundary.  At most one worker
+subprocess at a time may be in OCR or text cleanup; once that worker emits
+``ocr_organized``, the next queued worker may start OCR while the previous one
+continues with glossary generation, translation, merge and export.  Workers
 are isolated Python processes so Stop can terminate the whole process tree and
 release OCR/model resources cleanly.
 
@@ -105,9 +108,11 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from novel_translator.api_client import list_api_models, test_api_connection  # noqa: E402
 from novel_translator.api_providers import (  # noqa: E402
+    DEFAULT_MAX_TOTAL_CONCURRENCY,
     ENABLED_PROVIDER_IDS,
     PROVIDERS,
     get_provider,
+    model_max_total_concurrency,
     provider_env_vars,
     provider_payload,
     provider_requires_api_key,
@@ -132,8 +137,12 @@ from novel_translator.config import (  # noqa: E402
     stored_api_key,
     stored_api_key_status,
 )
+from novel_translator.concurrency import ConcurrencyCoordinator  # noqa: E402
 from novel_translator.errors import ApiError, ModelPreparationError  # noqa: E402
-from novel_translator.godot_events import EVENT_PREFIX  # noqa: E402
+from novel_translator.godot_events import (  # noqa: E402
+    EVENT_OCR_ORGANIZED,
+    EVENT_PREFIX,
+)
 from novel_translator.ndlocr48_setup import (  # noqa: E402
     ocr48_status,
     prepare_ndlocr48,
@@ -301,6 +310,7 @@ _CONFIG_SCHEMA: dict[str, tuple[str, str, type]] = {
     "api.model": ("api", "model", str),
     "api.temperature": ("api", "temperature", float),
     "api.max_output_tokens": ("api", "max_output_tokens", int),
+    "api.max_concurrency": ("api", "max_concurrency", int),
     "api.timeout_seconds": ("api", "timeout_seconds", int),
     "api.retries": ("api", "retries", int),
     "api.max_retry_wait_seconds": ("api", "max_retry_wait_seconds", int),
@@ -568,6 +578,7 @@ class Job:
         config_snapshot_path: str = "",
         api_key: str = "",
         merge_api_key: str = "",
+        max_concurrency: int = DEFAULT_MAX_TOTAL_CONCURRENCY,
     ) -> None:
         self.path = path
         self.input_dir = input_dir
@@ -579,12 +590,15 @@ class Job:
         self.stage = ""
         self.percent = 0.0
         self.cancelled = False
+        self.ocr_handoff_done = False
         self.proc: asyncio.subprocess.Process | None = None
         self.pid = 0
         self.error = ""
         self.config_snapshot_path = config_snapshot_path
         self.api_key = api_key
         self.merge_api_key = merge_api_key
+        self.max_concurrency = max(1, int(max_concurrency))
+        self.api_limited = False
 
 
 class Hub:
@@ -616,14 +630,24 @@ class Hub:
 
 
 class JobManager:
-    """Serial queue: at most one worker subprocess runs at a time."""
+    """OCR-gated queue.
 
-    def __init__(self, hub: Hub) -> None:
+    Only one book may be in OCR/text cleanup.  After its worker emits
+    ``ocr_organized``, the next queued book starts OCR while the previous book
+    keeps running its later stages.  Completed post-OCR workers release no
+    gate; their OCR slot was already handed off.  A failing or cancelled book
+    that never reaches the handoff still releases the OCR slot for the next.
+    """
+
+    def __init__(
+        self, hub: Hub, request_limiter: ConcurrencyCoordinator | None = None
+    ) -> None:
         self._hub = hub
+        self._request_limiter = request_limiter
         self._jobs: dict[str, Job] = {}
         self._queue: list[str] = []
-        self._runner_task: asyncio.Task | None = None
-        self._current: Job | None = None
+        self._tasks: set[asyncio.Task] = set()
+        self._current: Job | None = None  # holder of the single OCR slot
         self._closed = False
 
     # ---------- status / logging helpers
@@ -648,10 +672,56 @@ class JobManager:
 
     # ---------- queue
 
-    def _ensure_runner(self) -> None:
-        if self._runner_task is None or self._runner_task.done():
-            if self._queue and not self._closed:
-                self._runner_task = asyncio.create_task(self._run_queue())
+    def _start_next_job(self) -> None:
+        """Start the first waiting book if the OCR slot is free."""
+
+        if self._closed or self._current is not None:
+            return
+        while self._queue:
+            queued_path = self._queue.pop(0)
+            candidate = self._jobs.get(queued_path)
+            if (
+                candidate is None
+                or not candidate.active
+                or candidate.lifecycle != "queued"
+            ):
+                continue
+            candidate.lifecycle = "starting"
+            candidate.ocr_handoff_done = False
+            self._current = candidate
+            task = asyncio.create_task(self._run_job_task(candidate))
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+            return
+
+    def _release_ocr(self, job: Job) -> None:
+        """Hand the single OCR slot to the next queued book, once."""
+
+        if job.ocr_handoff_done:
+            return
+        job.ocr_handoff_done = True
+        if self._current is job:
+            self._current = None
+            self._start_next_job()
+
+    def _activate_api_job(self, job: Job) -> None:
+        if job.api_limited:
+            return
+        if job.opts.get("parse_only") or job.opts.get("export_only"):
+            return
+        job.api_limited = True
+        self._refresh_request_limit()
+
+    def _refresh_request_limit(self) -> None:
+        if self._request_limiter is None:
+            return
+        limits = [
+            job.max_concurrency
+            for job in self._jobs.values()
+            if job.active and job.api_limited
+        ]
+        if limits:
+            self._request_limiter.set_limit(min(limits))
 
     async def start(self, path: str, opts: dict) -> tuple[str, bool]:
         """Queue a folder. Returns (error_message, is_duplicate)."""
@@ -742,48 +812,33 @@ class JobManager:
             config_snapshot_path=snapshot_path,
             api_key=main_key,
             merge_api_key=merge_key,
+            max_concurrency=int(config.api.max_concurrency),
         )
         self._jobs[path] = job
         self._queue.append(path)
         job.row_status = "queued"
         await self._hub.broadcast({"type": "job_status", "path": path, "status": "queued"})
         await self._log(job, "INFO", f"已加入队列：{folder.name}")
-        self._ensure_runner()
+        self._start_next_job()
         return "", False
 
-    async def _run_queue(self) -> None:
+    async def _run_job_task(self, job: Job) -> None:
         try:
-            while not self._closed:
-                job: Job | None = None
-                while self._queue:
-                    queued_path = self._queue.pop(0)
-                    candidate = self._jobs.get(queued_path)
-                    if candidate and candidate.active and candidate.lifecycle == "queued":
-                        job = candidate
-                        break
-                if job is None:
-                    break
-                job.lifecycle = "starting"
-                self._current = job
+            await self._run_job(job)
+        except Exception as exc:  # noqa: BLE001 - one job must not kill the queue
+            message = f"任务调度失败：{type(exc).__name__}: {exc}"
+            log(f"[backend] {job.input_dir.name} {message}")
+            proc = job.proc
+            if proc is not None:
                 try:
-                    await self._run_job(job)
-                except Exception as exc:  # noqa: BLE001 - one job must not kill the queue
-                    message = f"任务调度失败：{type(exc).__name__}: {exc}"
-                    log(f"[backend] {job.input_dir.name} {message}")
-                    proc = job.proc
-                    if proc is not None:
-                        try:
-                            if proc.returncode is None:
-                                await _kill_tree(job.pid)
-                        except Exception:  # noqa: BLE001 - best-effort cleanup
-                            pass
-                        job.proc = None
-                    await self._finish_job(job, "error", False, -1, error=message)
-                finally:
-                    self._current = None
+                    if proc.returncode is None:
+                        await _kill_tree(job.pid)
+                except Exception:  # noqa: BLE001 - best-effort cleanup
+                    pass
+                job.proc = None
+            await self._finish_job(job, "error", False, -1, error=message)
         finally:
-            self._current = None
-            self._runner_task = None
+            self._release_ocr(job)
 
     def _worker_env(self, job: Job | None = None) -> dict[str, str]:
         env = os.environ.copy()
@@ -792,6 +847,8 @@ class JobManager:
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUTF8"] = "1"
         env["JNT_PARENT_GUARD"] = "1"
+        if self._request_limiter is not None:
+            env.update(self._request_limiter.client_env())
         if job is not None and job.config_snapshot_path:
             # Frozen at enqueue time: config edits made while this job waits
             # must affect later jobs only.  Secrets travel via env, not the
@@ -985,6 +1042,12 @@ class JobManager:
             # Process exit code is the authoritative success signal; the result
             # event is currently only informational.
             pass
+        elif kind == EVENT_OCR_ORGANIZED:
+            # The worker keeps running the glossary/translation/merge/export
+            # stages; meanwhile the next book may start its OCR.
+            if job.active:
+                self._activate_api_job(job)
+                self._release_ocr(job)
 
     async def _finish_job(
         self,
@@ -1019,6 +1082,13 @@ class JobManager:
                 "output_dir": str(job.output_dir),
             }
         )
+        # A job that failed, was cancelled, or finished before emitting the
+        # handoff must still let the next queued book proceed.  The release is
+        # idempotent when the handoff already happened.
+        if job.api_limited:
+            job.api_limited = False
+            self._refresh_request_limit()
+        self._release_ocr(job)
 
     # ---------- stop
 
@@ -1041,6 +1111,9 @@ class JobManager:
 
     async def stop_all(self) -> int:
         jobs = [job for job in self._jobs.values() if job.active]
+        # Cancel waiting jobs first so an OCR slot released by a dying worker
+        # cannot start another book in the middle of "stop all".
+        jobs.sort(key=lambda job: job.lifecycle != "queued")
         stopped = 0
         for job in jobs:
             if await self.stop(job.path):
@@ -1050,12 +1123,9 @@ class JobManager:
     async def shutdown(self) -> None:
         self._closed = True
         await self.stop_all()
-        task = self._runner_task
-        if task is not None and not task.done():
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+        tasks = list(self._tasks)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def _kill_tree(pid: int) -> None:
@@ -1211,6 +1281,11 @@ def _api_draft_config(saved: AppConfig, incoming: object) -> AppConfig:
         except (TypeError, ValueError) as exc:
             raise CommandError(f"API 配置字段 {field} 的值无效：{exc}") from exc
         setattr(draft.api, field, value)
+    # API test/model-list commands do not run jobs and may carry an unsaved
+    # model switch that is lower than the saved total ceiling.  Normalize the
+    # draft's total limit to that model's ceiling so the unrelated job-level
+    # total setting does not block a connection check.
+    draft.api.max_concurrency = model_max_total_concurrency(draft.api.model)
     return draft.normalize()
 
 
@@ -1361,7 +1436,7 @@ class Session:
                 set_stored_api_key(config, included_key)
             try:
                 config.normalize()
-            except (TypeError, ValueError) as exc:
+            except (TypeError, ValueError, ConfigError) as exc:
                 raise CommandError(f"配置校验失败：{exc}") from exc
             save_config(config, CONFIG_PATH)
             log("[backend] 配置已保存" + ("（含 API Key）" if included_key else ""))
@@ -1614,7 +1689,9 @@ async def serve(host: str, port: int) -> None:
     hub = Hub()
     _hub = hub
     _shutdown = asyncio.Event()
-    jobs = JobManager(hub)
+    limiter = ConcurrencyCoordinator(DEFAULT_MAX_TOTAL_CONCURRENCY)
+    await limiter.start()
+    jobs = JobManager(hub, request_limiter=limiter)
     try:
         async with websockets.serve(
             lambda ws: handler(ws, hub, jobs), host, port
@@ -1633,6 +1710,7 @@ async def serve(host: str, port: int) -> None:
         raise SystemExit(1) from exc
     finally:
         await jobs.shutdown()
+        await limiter.close()
     log("[backend] 已停止")
 
 

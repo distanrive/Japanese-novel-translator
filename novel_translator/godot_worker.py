@@ -27,7 +27,10 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from novel_translator.config import load_config  # noqa: E402
-from novel_translator.godot_events import EVENT_PREFIX  # noqa: E402
+from novel_translator.godot_events import (  # noqa: E402
+    EVENT_OCR_ORGANIZED,
+    EVENT_PREFIX,
+)
 from novel_translator.pipeline import (  # noqa: E402
     append_fatal_error_log,
     run_pipeline,
@@ -56,6 +59,10 @@ def _emit_progress(phase: str, current: int, total: int, message: str) -> None:
             "message": message,
         }
     )
+
+
+def _emit_ocr_organized() -> None:
+    _emit({"kind": EVENT_OCR_ORGANIZED})
 
 
 def _start_parent_watchdog() -> None:
@@ -144,6 +151,7 @@ def main(argv: list[str] | None = None) -> int:
             export_only=args.export_only,
             log_callback=_emit_log,
             progress_callback=_emit_progress,
+            ocr_organized_callback=_emit_ocr_organized,
         )
     except Exception as exc:  # noqa: BLE001 - report a readable failure to the GUI
         traceback.print_exc(file=sys.stderr)

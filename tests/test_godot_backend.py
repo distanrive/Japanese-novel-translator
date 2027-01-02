@@ -235,6 +235,7 @@ class GodotBackendProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(config_data["config"]["translation"]["concurrency"], 64)
         self.assertEqual(config_data["config"]["paragraph_merge"]["concurrency"], 64)
         self.assertEqual(config_data["config"]["api"]["max_output_tokens"], 65536)
+        self.assertEqual(config_data["config"]["api"]["max_concurrency"], 256)
         self.assertFalse(config_data["config"]["translation"]["extract_glossary"])
         self.assertTrue(config_data["config"]["glossary_generation"]["enabled"])
         self.assertEqual(config_data["config"]["runtime"]["log_keep"], 20)
@@ -336,6 +337,71 @@ class GodotBackendProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ack["ok"])
         config_data = self._last(messages, "config_data")
         self.assertEqual(config_data["config"]["filename_hints"], defaults)
+
+    async def test_total_concurrency_config_validation_and_model_bounds(self) -> None:
+        ack, messages = await self._command(
+            "config_set",
+            {
+                "config": {
+                    "api": {"model": "deepseek-v4-pro", "max_concurrency": 401}
+                }
+            },
+        )
+        self.assertFalse(ack["ok"])
+        self.assertIn("400", ack["error"])
+
+        ack, messages = await self._command(
+            "config_set",
+            {
+                "config": {
+                    "api": {"max_concurrency": 64},
+                    "translation": {"concurrency": 64},
+                }
+            },
+        )
+        self.assertFalse(ack["ok"])
+        self.assertIn("必须大于", ack["error"])
+
+        # Neither rejected save may have changed the persisted configuration.
+        ack, messages = await self._command("config_get")
+        self.assertTrue(ack["ok"])
+        config_data = self._last(messages, "config_data")
+        self.assertEqual(config_data["config"]["api"]["max_concurrency"], 256)
+        self.assertEqual(config_data["config"]["api"]["model"], "deepseek-flash")
+
+        ack, messages = await self._command(
+            "config_set",
+            {
+                "config": {
+                    "api": {
+                        "model": "deepseek-v4-pro",
+                        "max_concurrency": 400,
+                    },
+                    "translation": {"concurrency": 64},
+                    "paragraph_merge": {"concurrency": 64},
+                }
+            },
+        )
+        self.assertTrue(ack["ok"], ack)
+        config_data = self._last(messages, "config_data")
+        self.assertEqual(config_data["config"]["api"]["max_concurrency"], 400)
+        self.assertEqual(config_data["config"]["api"]["model"], "deepseek-v4-pro")
+
+        ack, _messages = await self._command(
+            "config_set",
+            {
+                "config": {
+                    "api": {"model": "deepseek-flash", "max_concurrency": 2001}
+                }
+            },
+        )
+        self.assertFalse(ack["ok"])
+        self.assertIn("2000", ack["error"])
+
+        ack, messages = await self._command("config_restore")
+        self.assertTrue(ack["ok"])
+        config_data = self._last(messages, "config_data")
+        self.assertEqual(config_data["config"]["api"]["max_concurrency"], 256)
 
     async def test_reasoning_and_paragraph_merge_config_roundtrip_and_job_guard(self) -> None:
         ack, messages = await self._command("config_get")

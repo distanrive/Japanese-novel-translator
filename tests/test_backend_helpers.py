@@ -9,6 +9,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from novel_translator.api_providers import PROVIDERS
@@ -148,6 +149,16 @@ class BackendHelperTests(unittest.TestCase):
         self.assertEqual(backend._phase_percent("merge", 1, 2), 94.0)
         self.assertEqual(backend._phase_percent("export", 1, 1), 99.0)
         self.assertEqual(backend._phase_percent("done", 1, 1), 100.0)
+
+    def test_api_probe_draft_model_switch_does_not_inherit_incompatible_total_limit(self) -> None:
+        backend = self.backend
+        saved = AppConfig().normalize()
+        saved.api.max_concurrency = 1000
+        self.assertEqual(saved.api.model, "deepseek-flash")
+        draft = backend._api_draft_config(saved, {"model": "deepseek-v4-pro"})
+        self.assertEqual(draft.api.model, "deepseek-v4-pro")
+        self.assertEqual(draft.api.max_concurrency, 400)
+        self.assertEqual(saved.api.max_concurrency, 1000)
 
 
 class _RecordingHub:
@@ -317,6 +328,233 @@ class JobManagerRobustnessTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(manager._current)
         await manager.shutdown()
 
+    async def test_ocr_handoff_starts_next_book_while_previous_keeps_running(self) -> None:
+        hub = _RecordingHub()
+        manager = self.backend.JobManager(hub)
+        started = {name: asyncio.Event() for name in ("first", "second", "third")}
+        release = {name: asyncio.Event() for name in ("first", "second", "third")}
+        runs: list[str] = []
+
+        async def fake_run_job(job) -> None:
+            name = job.input_dir.name
+            runs.append(name)
+            started[name].set()
+            await release[name].wait()
+            await manager._finish_job(job, "done", True, 0)
+
+        manager._run_job = fake_run_job
+        first = self._make_folder("first")
+        second = self._make_folder("second")
+        third = self._make_folder("third")
+        for folder in (first, second, third):
+            err, duplicate = await manager.start(folder, {"parse_only": True})
+            self.assertEqual((err, duplicate), ("", False))
+        await asyncio.wait_for(started["first"].wait(), 2)
+        self.assertEqual(runs, ["first"])
+        self.assertFalse(started["second"].is_set())
+        self.assertIs(manager._current, manager._jobs[first])
+
+        await manager._handle_event(
+            manager._jobs[first],
+            json.dumps({"kind": self.backend.EVENT_OCR_ORGANIZED}),
+        )
+        await asyncio.wait_for(started["second"].wait(), 2)
+        # The first book is still running its later stages, the second is now
+        # allowed to start OCR, and the third must still wait for the handoff.
+        self.assertTrue(manager._jobs[first].active)
+        self.assertIn(manager._jobs[first].lifecycle, {"starting", "running"})
+        self.assertIs(manager._current, manager._jobs[second])
+        self.assertEqual(runs, ["first", "second"])
+        self.assertFalse(started["third"].is_set())
+
+        # A duplicated handoff is harmless.
+        await manager._handle_event(
+            manager._jobs[first],
+            json.dumps({"kind": self.backend.EVENT_OCR_ORGANIZED}),
+        )
+        self.assertFalse(started["third"].is_set())
+
+        # Once the second book finishes cleanup, the third starts even though
+        # the first book has not finished yet.
+        await manager._handle_event(
+            manager._jobs[second],
+            json.dumps({"kind": self.backend.EVENT_OCR_ORGANIZED}),
+        )
+        await asyncio.wait_for(started["third"].wait(), 2)
+        self.assertEqual(runs, ["first", "second", "third"])
+        self.assertTrue(manager._jobs[first].active)
+        self.assertTrue(manager._jobs[second].active)
+        self.assertIs(manager._current, manager._jobs[third])
+
+        # Finishing an earlier book must not disturb the current OCR owner.
+        release["first"].set()
+        await self._wait_for(lambda: not manager._jobs[first].active)
+        self.assertIs(manager._current, manager._jobs[third])
+        self.assertTrue(manager._jobs[second].active)
+        for name in ("second", "third"):
+            release[name].set()
+        await self._wait_for(lambda: not manager.has_active_jobs())
+        self.assertIsNone(manager._current)
+        self.assertEqual(
+            manager._jobs[first].lifecycle,
+            manager._jobs[second].lifecycle,
+            manager._jobs[third].lifecycle,
+        )
+        self.assertEqual(manager._jobs[first].lifecycle, "done")
+        await manager.shutdown()
+
+    async def test_cancelled_queued_book_does_not_start_after_handoff(self) -> None:
+        hub = _RecordingHub()
+        manager = self.backend.JobManager(hub)
+        started = {name: asyncio.Event() for name in ("first", "second", "third")}
+        release = asyncio.Event()
+        second_release = asyncio.Event()
+
+        async def fake_run_job(job) -> None:
+            name = job.input_dir.name
+            started[name].set()
+            if name == "first":
+                await release.wait()
+            elif name == "second":
+                await second_release.wait()
+            await manager._finish_job(job, "done", True, 0)
+
+        manager._run_job = fake_run_job
+        first = self._make_folder("first")
+        second = self._make_folder("second")
+        third = self._make_folder("third")
+        await manager.start(first, {"parse_only": True})
+        await manager.start(second, {"parse_only": True})
+        await manager.start(third, {"parse_only": True})
+        await asyncio.wait_for(started["first"].wait(), 2)
+        await manager._handle_event(
+            manager._jobs[first],
+            json.dumps({"kind": self.backend.EVENT_OCR_ORGANIZED}),
+        )
+        await asyncio.wait_for(started["second"].wait(), 2)
+        self.assertTrue(await manager.stop(third))
+        self.assertEqual(manager._jobs[third].lifecycle, "cancelled")
+        self.assertFalse(started["third"].is_set())
+        release.set()
+        second_release.set()
+        await self._wait_for(lambda: not manager.has_active_jobs())
+        self.assertFalse(started["third"].is_set())
+        self.assertEqual(manager._jobs[third].lifecycle, "cancelled")
+        await manager.shutdown()
+
+    async def test_stop_all_cancels_waiting_book_without_starting_it(self) -> None:
+        hub = _RecordingHub()
+        manager = self.backend.JobManager(hub)
+        started = {name: asyncio.Event() for name in ("first", "second", "third")}
+
+        async def fake_run_job(job) -> None:
+            started[job.input_dir.name].set()
+            while not job.cancelled:
+                await asyncio.sleep(0.01)
+            await manager._finish_job(
+                job, "cancelled", False, 0, cancelled=True
+            )
+
+        manager._run_job = fake_run_job
+        first = self._make_folder("first")
+        second = self._make_folder("second")
+        third = self._make_folder("third")
+        for folder in (first, second, third):
+            await manager.start(folder, {"parse_only": True})
+        await asyncio.wait_for(started["first"].wait(), 2)
+        await manager._handle_event(
+            manager._jobs[first],
+            json.dumps({"kind": self.backend.EVENT_OCR_ORGANIZED}),
+        )
+        await asyncio.wait_for(started["second"].wait(), 2)
+        self.assertFalse(started["third"].is_set())
+
+        self.assertEqual(await manager.stop_all(), 3)
+        await self._wait_for(lambda: not manager.has_active_jobs())
+        self.assertFalse(started["third"].is_set())
+        self.assertEqual(
+            {manager._jobs[folder].lifecycle for folder in (first, second, third)},
+            {"cancelled"},
+        )
+        await manager.shutdown()
+
+    async def test_api_concurrency_limit_tracks_only_active_api_jobs(self) -> None:
+        class RecordingCoordinator:
+            def __init__(self) -> None:
+                self.limits: list[int] = []
+
+            def set_limit(self, limit: int) -> None:
+                self.limits.append(int(limit))
+
+            def client_env(self) -> dict[str, str]:
+                return {
+                    "NOVEL_TRANSLATOR_CONCURRENCY_HOST": "127.0.0.1",
+                    "NOVEL_TRANSLATOR_CONCURRENCY_PORT": "1",
+                    "NOVEL_TRANSLATOR_CONCURRENCY_TOKEN": "test-token",
+                }
+
+        hub = _RecordingHub()
+        coordinator = RecordingCoordinator()
+        manager = self.backend.JobManager(hub, request_limiter=coordinator)
+        started = {name: asyncio.Event() for name in ("first", "second", "third")}
+        release = {name: asyncio.Event() for name in ("first", "second", "third")}
+
+        async def fake_run_job(job) -> None:
+            name = job.input_dir.name
+            started[name].set()
+            await release[name].wait()
+            await manager._finish_job(job, "done", True, 0)
+
+        manager._run_job = fake_run_job
+        first = self._make_folder("first")
+        second = self._make_folder("second")
+        third = self._make_folder("third")
+        await manager.start(first, {"parse_only": True})
+        await manager.start(second, {"parse_only": True})
+        await manager.start(third, {"parse_only": True})
+        manager._jobs[first].opts["parse_only"] = False
+        manager._jobs[second].opts["parse_only"] = False
+        manager._jobs[first].max_concurrency = 300
+        manager._jobs[second].max_concurrency = 200
+        manager._jobs[third].max_concurrency = 50
+        await asyncio.wait_for(started["first"].wait(), 2)
+        env = manager._worker_env(manager._jobs[first])
+        self.assertEqual(
+            env["NOVEL_TRANSLATOR_CONCURRENCY_TOKEN"], "test-token"
+        )
+
+        await manager._handle_event(
+            manager._jobs[first],
+            json.dumps({"kind": self.backend.EVENT_OCR_ORGANIZED}),
+        )
+        await asyncio.wait_for(started["second"].wait(), 2)
+        self.assertEqual(coordinator.limits, [300])
+
+        await manager._handle_event(
+            manager._jobs[second],
+            json.dumps({"kind": self.backend.EVENT_OCR_ORGANIZED}),
+        )
+        await asyncio.wait_for(started["third"].wait(), 2)
+        self.assertEqual(coordinator.limits, [300, 200])
+
+        # The third book is parse-only, so its lower snapshot does not throttle
+        # the active API workers.
+        await manager._handle_event(
+            manager._jobs[third],
+            json.dumps({"kind": self.backend.EVENT_OCR_ORGANIZED}),
+        )
+        self.assertEqual(coordinator.limits, [300, 200])
+
+        # Finishing the 200-slot book leaves the 300-slot book active.
+        release["second"].set()
+        await self._wait_for(lambda: not manager._jobs[second].active)
+        self.assertEqual(coordinator.limits, [300, 200, 300])
+        release["first"].set()
+        release["third"].set()
+        await self._wait_for(lambda: not manager.has_active_jobs())
+        self.assertEqual(coordinator.limits, [300, 200, 300])
+        await manager.shutdown()
+
     async def test_model_prepare_is_single_flight(self) -> None:
         backend = self.backend
         self.addCleanup(setattr, backend, "_model_prepare_task", None)
@@ -345,6 +583,47 @@ class JobManagerRobustnessTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(calls), 1, backend_name)
             self.assertEqual(result_one, {"ready": True, "models": []})
             self.assertEqual(result_two, result_one)
+
+
+class GodotWorkerHandoffTests(unittest.TestCase):
+    def test_worker_emits_ocr_organized_from_pipeline_callback(self) -> None:
+        from novel_translator import godot_worker
+
+        emitted: list[dict] = []
+
+        def fake_pipeline(*args, **kwargs):
+            callback = kwargs["ocr_organized_callback"]
+            callback()
+            return SimpleNamespace(
+                input_dir=Path("input"),
+                output_dir=Path("output"),
+                jp_markdown=Path("output/book_jp.md"),
+                zh_markdown=None,
+                warnings=[],
+            )
+
+        with (
+            mock.patch.object(godot_worker, "_start_parent_watchdog"),
+            mock.patch.object(godot_worker, "load_config", return_value=AppConfig()),
+            mock.patch.object(godot_worker, "run_pipeline", side_effect=fake_pipeline),
+            mock.patch.object(godot_worker, "_emit", side_effect=emitted.append),
+        ):
+            code = godot_worker.main(
+                [
+                    "--config",
+                    "config.json",
+                    "--input",
+                    "input",
+                    "--output",
+                    "output",
+                    "--parse-only",
+                ]
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            [payload for payload in emitted if payload.get("kind") == "ocr_organized"],
+            [{"kind": "ocr_organized"}],
+        )
 
 
 if __name__ == "__main__":

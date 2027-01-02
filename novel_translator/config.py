@@ -19,12 +19,14 @@ from typing import Any, TypeVar
 
 from .api_providers import (
     DEEPSEEK_BASE_URL,
+    DEFAULT_MAX_TOTAL_CONCURRENCY,
     DEEPSEEK_MODELS,
     DEFAULT_MODEL,
     DEFAULT_PROVIDER,
     DEFAULT_PROTOCOL,
     ENABLED_PROTOCOL_IDS,
     ENABLED_PROVIDER_IDS,
+    model_max_total_concurrency,
     provider_env_vars,
 )
 from .reasoning import (
@@ -107,6 +109,11 @@ class ApiConfig:
     model: str = "deepseek-flash"
     temperature: float = 0.35
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
+    # Application-wide cap on simultaneous API requests across every book,
+    # translation/merge/glossary stage and HTTP retry.  The allowed upper
+    # bound depends on the selected model and the value must cover each
+    # configured per-stage concurrency.
+    max_concurrency: int = DEFAULT_MAX_TOTAL_CONCURRENCY
     timeout_seconds: int = 180
     retries: int = 3
     max_retry_wait_seconds: int = 60
@@ -440,6 +447,24 @@ class AppConfig:
         paragraph_merge.concurrency = min(
             MAX_CONCURRENCY, max(1, int(paragraph_merge.concurrency))
         )
+        total_concurrency = int(api.max_concurrency)
+        model_limit = model_max_total_concurrency(api.model)
+        if total_concurrency > model_limit:
+            raise ConfigError(
+                f"总最大并发数（api.max_concurrency={total_concurrency}）"
+                f"超过当前模型 {api.model} 的上限 {model_limit}"
+            )
+        required_total = max(
+            int(translation.concurrency), int(paragraph_merge.concurrency)
+        )
+        if total_concurrency <= required_total:
+            raise ConfigError(
+                f"总最大并发数（api.max_concurrency={total_concurrency}）"
+                f"必须大于单个任务的并发设置（翻译 {translation.concurrency} / "
+                f"合并 {paragraph_merge.concurrency}）；"
+                "请提高总最大并发数，或降低单书翻译/合并并发数"
+            )
+        api.max_concurrency = total_concurrency
 
         self.runtime.last_input_dir = str(self.runtime.last_input_dir or "")
         self.runtime.last_output_dir = str(self.runtime.last_output_dir or "")

@@ -35,6 +35,23 @@ ENABLED_PROVIDER_IDS: tuple[str, ...] = ("deepseek",)
 ENABLED_PROTOCOL_IDS: tuple[str, ...] = (PROTOCOL_OPENAI_CHAT,)
 DEEPSEEK_MODELS: tuple[str, ...] = ("deepseek-flash", "deepseek-v4-pro")
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
+# Account-level request concurrency upper bounds used by the application-side
+# total limiter.  These are deliberately below the documented account limits
+# to leave headroom; the application default is much lower still.
+DEEPSEEK_MODEL_MAX_CONCURRENCY: dict[str, int] = {
+    "deepseek-flash": 2000,
+    "deepseek-v4-pro": 400,
+}
+DEFAULT_MAX_TOTAL_CONCURRENCY = 256
+
+
+def model_max_total_concurrency(model: str) -> int:
+    """Return the allowed total request-concurrency maximum for a model."""
+
+    return DEEPSEEK_MODEL_MAX_CONCURRENCY.get(
+        str(model or "").strip(),
+        DEEPSEEK_MODEL_MAX_CONCURRENCY[DEFAULT_MODEL],
+    )
 
 
 @dataclass(frozen=True)

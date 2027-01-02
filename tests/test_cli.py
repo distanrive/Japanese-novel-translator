@@ -250,6 +250,8 @@ class CliTests(unittest.TestCase):
                         "120",
                         "--translation-concurrency",
                         "32",
+                        "--max-concurrency",
+                        "100",
                         "--ocr-lanes",
                         "2",
                         "--extract-glossary",
@@ -271,6 +273,7 @@ class CliTests(unittest.TestCase):
             self.assertEqual(config.translation.max_source_chars, 6000)
             self.assertEqual(config.translation.max_blocks, 120)
             self.assertEqual(config.translation.concurrency, 32)
+            self.assertEqual(config.api.max_concurrency, 100)
             self.assertEqual(config.ocr.lanes, 2)
             self.assertTrue(config.translation.extract_glossary)
 
@@ -286,6 +289,25 @@ class CliTests(unittest.TestCase):
             self.assertIn("配置文件", text)
             self.assertIn("备份", text)
             self.assertTrue(list(Path(tmp).glob("config.json.bak.*")))
+
+    def test_total_concurrency_cli_validation_rejects_equal_single_book_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                code = main(
+                    [
+                        "--config",
+                        str(Path(tmp) / "missing-config.json"),
+                        "--max-concurrency",
+                        "64",
+                        "--translation-concurrency",
+                        "64",
+                        "--input",
+                        str(Path(tmp) / "missing-book"),
+                    ]
+                )
+            self.assertEqual(code, 1)
+            self.assertIn("总最大并发数", stderr.getvalue())
 
     def test_missing_api_key_exit_code(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

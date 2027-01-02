@@ -73,7 +73,8 @@ func _build_project_group() -> TitledGroup:
 			+ "输出日文与中文 Markdown。"))
 	box.add_child(_paragraph(
 			"输入只接受文件夹（第一层直接包含扫描图）；一次可加入多个文件夹，"
-			+ "任务在后端按队列依次执行。"))
+			+ "一本书完成 OCR 与文本整理后，下一本即可开始 OCR，"
+			+ "前一本书继续后续流程。"))
 	box.add_child(_paragraph("输入文件夹本身不会被修改；输出写入它旁边的 _output 文件夹。"))
 	return group
 

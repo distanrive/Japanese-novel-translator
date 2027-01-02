@@ -161,6 +161,7 @@ class PipelineTests(unittest.TestCase):
         )
         engine = FakeOcrEngine(pages)
         client = FakeTranslationClient()
+        handoffs: list[bool] = []
         with self.assertRaises(QualityGateError) as context:
             run_pipeline(
                 self.input_dir,
@@ -168,9 +169,11 @@ class PipelineTests(unittest.TestCase):
                 config,
                 client=client,
                 ocr_engine_factory=lambda _cfg: engine,
+                ocr_organized_callback=lambda: handoffs.append(True),
             )
         self.assertEqual(context.exception.pages, [2])
         self.assertEqual(client.calls, 0)
+        self.assertEqual(handoffs, [])
         report_path = self.output_dir / "work" / "reports" / "ocr_retry.csv"
         rows = read_csv_rows(report_path)
         self.assertEqual(len(rows), 1)
@@ -197,6 +200,49 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(page_two["review_accepted"])
         accepted_rows = read_csv_rows(report_path)
         self.assertEqual(accepted_rows[0]["status"], "accepted")
+
+    def test_ocr_organized_callback_fires_after_cleanup_before_translation(self) -> None:
+        config = default_test_config()
+        engine = FakeOcrEngine(page_lines_for_book())
+        client = FakeTranslationClient()
+        events: list[tuple] = []
+        document_path = self.output_dir / "work" / "document.json"
+
+        def on_progress(phase: str, current: int, total: int, _message: str) -> None:
+            events.append(("progress", phase, current, total))
+
+        def on_ocr_organized() -> None:
+            events.append(("handoff", document_path.exists()))
+
+        result = run_pipeline(
+            self.input_dir,
+            self.output_dir,
+            config,
+            client=client,
+            ocr_engine_factory=lambda _cfg: engine,
+            progress_callback=on_progress,
+            ocr_organized_callback=on_ocr_organized,
+        )
+        self.assertTrue(result.zh_markdown and result.zh_markdown.exists())
+        self.assertEqual(client.calls, 1)
+        handoff_indexes = [
+            index for index, event in enumerate(events) if event[0] == "handoff"
+        ]
+        self.assertEqual(len(handoff_indexes), 1)
+        handoff_index = handoff_indexes[0]
+        self.assertEqual(events[handoff_index], ("handoff", True))
+        clean_done = max(
+            index
+            for index, event in enumerate(events)
+            if event[:4] == ("progress", "clean", 1, 1)
+        )
+        translate_started = min(
+            index
+            for index, event in enumerate(events)
+            if event[0] == "progress" and event[1] == "translate"
+        )
+        self.assertLess(clean_done, handoff_index)
+        self.assertLess(handoff_index, translate_started)
 
     def test_missing_api_key_is_rejected_before_ocr(self) -> None:
         config = default_test_config()

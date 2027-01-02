@@ -3,6 +3,62 @@
 All notable changes to Japanese Novel Translator are recorded here. The root
 [`version`](version) file remains the single version source.
 
+## 2.5.0 — 2027-01-02
+
+- **Multi-book OCR handoff, enabled by default with no switch.** A GUI folder
+  queue may now start the next book's OCR as soon as the previous book finishes
+  OCR quality checks, text cleanup and document reconstruction. The previous
+  worker continues with automatic glossary generation, translation, optional
+  paragraph merge and Markdown export, so those later stages overlap the next
+  book's OCR. The CLI still processes one folder per run.
+- **One OCR gate and failure/cancellation isolation.** The backend allows at
+  most one worker at a time to be in OCR or text cleanup. A new
+  `ocr_organized` worker event is emitted only after the parsed document has
+  been written; the backend starts the next queued book on that event and
+  ignores duplicate handoffs. A book that finishes, fails or is cancelled
+  before the handoff releases the OCR slot for the next one. Stopping a book
+  terminates only its worker, and Stop All cancels waiting books before
+  terminating active workers. The OCR handoff itself adds no switch or schema
+  change.
+- **Global API concurrency cap (`api.max_concurrency`).** New setting, default
+  **256**, limits simultaneous API requests across every book and every API
+  stage (translation, paragraph merge and automatic glossary/Search). The
+  allowed maximum depends on the selected main model: **deepseek-flash:
+  2000**, **deepseek-v4-pro: 400**. The value must be **strictly greater**
+  than both `translation.concurrency` and `paragraph_merge.concurrency`;
+  configuration load/save, backend `config_set`, CLI `--max-concurrency` and
+  the GUI enforce this. Switching to a lower-ceiling model clamps the GUI
+  value. The Godot backend runs a loopback permit coordinator; every worker
+  API client acquires one permit per HTTP attempt and releases it on success,
+  failure, retry or process exit. Workers of API-active books share capacity
+  equal to the smallest snapshot among them; parse-only/export-only workers
+  do not consume it. Each book also keeps its own OCR lane and per-stage
+  concurrency settings. `CONFIG_SCHEMA_VERSION` remains 6.
+- **Resource scope documented.** Already-handed-off books may continue their
+  later stages together; their API requests are bounded by the shared total
+  cap above. README, DEVELOPMENT and GUI text describe the behavior. The work
+  page stage bars
+  are stored per folder: selecting a queue row shows that folder's OCR,
+  translation and merge progress, and background updates for other folders no
+  longer move the bars. With no row selected they follow the most recent
+  update. Each queue row keeps its own status and overall percentage.
+- **Tests and validation.** Added coverage for the OCR-organized callback
+  boundary, worker event emission, idempotent handoff, three-book chained
+  overlap, cancellation of a queued book, Stop All ordering, and release of
+  the OCR slot when a worker fails before the handoff. The Godot work-progress
+  probe now also covers per-folder accumulation, selection pinning, switching
+  between completed and parse-only jobs, background updates, rerun reset,
+  cancellation and removing the selected row. Added cross-process limiter
+  tests (loopback coordinator, permit wait/release, limit increase,
+  cancellation and bad tokens), API-client acquire/release coverage, strict
+  single-book/model-bound validation in config/CLI/backend, and GUI ceiling
+  checks for flash 2000 / pro 400. Full offline suite:
+  **393 tests OK (1 skipped)**, the optional OpenCV crop test skipped; the three Godot
+  4.7.2 headless smoke/layout/work-progress probes passed. Release check
+  (including the `uv.lock` check), `compileall`, `git diff --check` and Ruff
+  unused-code checks also passed. No real OCR, DeepSeek, Search, config,
+  API key or book output was used or modified.
+
 ## 2.4.0 — 2027-01-02
 
 - **One shared-model OCR worker with page lanes.** Replaced the 2.3.0 pool of

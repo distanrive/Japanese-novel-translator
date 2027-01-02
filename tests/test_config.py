@@ -39,6 +39,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.ocr.lanes, 1)
         self.assertEqual(config.api.reasoning_mode, "max")
         self.assertEqual(config.api.max_output_tokens, 65536)
+        self.assertEqual(config.api.max_concurrency, 256)
         self.assertEqual(config.translation.max_source_chars, 9000)
         self.assertEqual(config.translation.max_blocks, 200)
         self.assertEqual(config.translation.context_paragraphs, 100)
@@ -93,6 +94,7 @@ class ConfigTests(unittest.TestCase):
                         "api": {
                             "temperature": 9,
                             "max_output_tokens": 10,
+                            "max_concurrency": 400,
                             "retries": -5,
                         },
                         "ocr": {
@@ -119,6 +121,7 @@ class ConfigTests(unittest.TestCase):
             config = load_config(path)
             self.assertEqual(config.api.temperature, 2.0)
             self.assertEqual(config.api.max_output_tokens, 256)
+            self.assertEqual(config.api.max_concurrency, 400)
             self.assertEqual(config.api.retries, 0)
             self.assertEqual(config.ocr.backend, "ndlocr48")
             self.assertEqual(config.ocr.ndlocr48_device, "auto")
@@ -131,6 +134,66 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(config.translation.concurrency, 1)
             self.assertEqual(config.paragraph_merge.batch_blocks, 1)
             self.assertEqual(config.paragraph_merge.concurrency, 256)
+
+    def test_total_concurrency_respects_model_limit_and_single_book_floor(self) -> None:
+        config = AppConfig()
+        config.api.model = "deepseek-flash"
+        config.api.max_concurrency = 2000
+        config.normalize()
+
+        config.api.max_concurrency = 2001
+        with self.assertRaises(ConfigError) as context:
+            config.normalize()
+        self.assertIn("2000", str(context.exception))
+
+        config = AppConfig()
+        config.api.model = "deepseek-v4-pro"
+        config.api.max_concurrency = 400
+        config.normalize()
+        config.api.max_concurrency = 401
+        with self.assertRaises(ConfigError) as context:
+            config.normalize()
+        self.assertIn("400", str(context.exception))
+
+        config = AppConfig()
+        config.api.model = "deepseek-v4-pro"
+        config.api.max_concurrency = 64
+        with self.assertRaises(ConfigError):
+            config.normalize()
+
+        config = AppConfig()
+        config.api.model = "deepseek-v4-pro"
+        config.api.max_concurrency = 65
+        config.normalize()
+        config.translation.concurrency = 65
+        with self.assertRaises(ConfigError):
+            config.normalize()
+        config.translation.concurrency = 64
+        config.paragraph_merge.concurrency = 65
+        with self.assertRaises(ConfigError):
+            config.normalize()
+        config.paragraph_merge.concurrency = 64
+        config.normalize()
+
+    def test_invalid_total_concurrency_has_backup_on_load(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": CONFIG_SCHEMA_VERSION,
+                        "api": {"max_concurrency": 64},
+                        "translation": {"concurrency": 64},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError) as context:
+                load_config(path)
+            self.assertIn("api.max_concurrency", str(context.exception))
+            backup = Path(context.exception.backup_path)
+            self.assertTrue(backup.is_file())
+            self.assertEqual(backup.read_text(encoding="utf-8"), path.read_text(encoding="utf-8"))
 
     def test_type_error_has_field_reason_and_backup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

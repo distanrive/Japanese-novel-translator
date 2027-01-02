@@ -121,6 +121,7 @@ class GodotGuiContractTests(unittest.TestCase):
             "上下文段落数",
             "翻译并发数",
             "合并并发数",
+            "总最大并发数",
             "OCR 流水线 lane 数",
             "保留日志份数",
             "提取术语候选（待审）",
@@ -138,12 +139,19 @@ class GodotGuiContractTests(unittest.TestCase):
         self.assertIn("folders_added", (GODOT / "scripts" / "ui" / "folder_drop_zone.gd").read_text(encoding="utf-8"))
         self.assertIn("_stage_bars", work)
         self.assertNotIn("_progress_bar", work)
+        self.assertIn("_table.item_selected.connect(_on_table_item_selected)", work)
+        self.assertIn("_selected_path", work)
+        self.assertIn("stage_state", work)
         self.assertIn('"filename_hints": {', config)
         self.assertIn('"filename_hints.blank": _hint_form_value(_hint_blank_edit)', config)
         self.assertIn("_default_hint_tokens", config)
         self.assertIn("_ocr_lanes_spin = _spin(1, 2, 1)", config)
         self.assertIn('"ocr.lanes": int(_ocr_lanes_spin.value)', config)
         self.assertIn('"lanes": int(_ocr_lanes_spin.value)', config)
+        self.assertIn('"api.max_concurrency": int(_max_concurrency_spin.value)', config)
+        self.assertIn('"max_concurrency": int(_max_concurrency_spin.value)', config)
+        self.assertIn('"deepseek-v4-pro": 400', config)
+        self.assertIn('"deepseek-flash": 2000', config)
         self.assertNotIn('"ocr.concurrency"', config)
         self.assertIn("_env_request_id = NetClient.send_command", about)
         self.assertIn("_model_request_id = NetClient.send_command", about)

@@ -1,9 +1,10 @@
 class_name WorkPage
 extends MarginContainer
-## 工作页：加入整本扫描图文件夹 -> 串行排队 -> 看进度与日志。
+## 工作页：加入整本扫描图文件夹 -> 按 OCR 整理完成接续 -> 看进度与日志。
 ##
 ## 输入单位固定为文件夹（见 FolderDropZone）。每个文件夹作为一整本处理，
-## 任务由后端严格串行执行：一个任务排队（queued），轮到它时依次进入 OCR/翻译/导出阶段。
+## 后端默认按 OCR 整理完成接续：同一时刻只让一本书做 OCR/文本整理，完成后
+## 下一本开始 OCR，前一本继续术语表、翻译、合并与导出。无需开关。
 ## 页面只根据后端广播更新行状态。
 
 const COL_NAME := 0
@@ -29,9 +30,10 @@ var _drop: FolderDropZone
 var _summary: Label
 ## 阶段名 -> ProgressBar；列表“进度”列仍是任务总百分比。
 var _stage_bars: Dictionary = {}
-## 本次任务实际进入过的长阶段；成功时只把进入过的阶段标满。
-var _stage_seen: Dictionary = {}
+## 当前阶段条显示的是哪个文件夹；选中项优先，未选中时跟随最近更新。
 var _progress_path := ""
+var _selected_path := ""
+var _follow_path := ""
 
 var _btn_start_all: Button
 var _btn_stop_all: Button
@@ -40,7 +42,7 @@ var _chk_continue: CheckBox
 var _ocr_mode_combo: OptionButton
 var _run_mode_combo: OptionButton
 
-## path -> {item, status, active, percent, output_dir, progress_message}
+## path -> {item, status, active, percent, output_dir, progress_message, stage_state}
 var _files: Dictionary = {}
 
 
@@ -97,13 +99,14 @@ func _build_ui() -> void:
 	_table.set_min_width(600.0)
 	_table.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_table.cell_action_pressed.connect(_on_row_action)
+	_table.item_selected.connect(_on_table_item_selected)
 	scroll.add_child(_table)
 
 	# ---- 文件夹列表下方的批量操作与本次运行选项 ----
 	_btn_start_all = _make_button("全部开始", "SuccessButton", _on_start_all)
 	_btn_start_all.tooltip_text = "开始所有未完成、失败或已取消的文件夹（已完成的请单独点「重跑」）"
 	_btn_stop_all = _make_button("全部停止", "DangerButton", _on_stop_all)
-	_btn_stop_all.tooltip_text = "取消排队中的任务并终止当前正在处理的任务"
+	_btn_stop_all.tooltip_text = "取消排队中的任务并终止所有正在处理的任务"
 	_btn_clear_all = _make_button("全部删除", "Button", _on_clear_all)
 	_btn_clear_all.tooltip_text = "停止全部任务并清空列表（不会删除磁盘上的任何文件）"
 	root.add_child(_toolbar_row([_btn_start_all, _btn_stop_all, _btn_clear_all]))
@@ -163,6 +166,8 @@ func _build_ui() -> void:
 	var stage_title := Label.new()
 	stage_title.text = "阶段进度"
 	stage_title.theme_type_variation = "Caption"
+	stage_title.tooltip_text = (
+		"选中文件夹时显示该文件夹的阶段进度；未选中时跟随最近更新的任务。")
 	stage_row.add_child(stage_title)
 	_stage_bars.clear()
 	for phase in STAGE_ORDER:
@@ -285,6 +290,7 @@ func _create_file_row(path: String) -> void:
 		"percent": 0.0,
 		"output_dir": "",
 		"progress_message": "",
+		"stage_state": _new_stage_state(),
 	}
 	_set_status(path, JntProto.STATUS_IDLE)
 	item.set_cell_tooltip(COL_PROGRESS, "尚未开始")
@@ -333,24 +339,85 @@ func _set_stage_bar(phase: String, value: float, tooltip: String) -> void:
 	bar.tooltip_text = tooltip
 
 
-func _reset_stage_progress() -> void:
-	_progress_path = ""
-	_stage_seen.clear()
+func _new_stage_state() -> Dictionary:
+	var values := {}
+	var tooltips := {}
 	for phase in STAGE_ORDER:
-		_set_stage_bar(
-				str(phase), 0.0,
-				"%s：未开始" % str(STAGE_TEXT.get(phase, phase)))
+		values[phase] = 0.0
+		tooltips[phase] = "%s：未开始" % str(STAGE_TEXT.get(phase, phase))
+	return {"values": values, "tooltips": tooltips, "seen": {}}
 
 
-func _complete_seen_stages() -> void:
+func _stage_state_for(path: String) -> Dictionary:
+	var info: Dictionary = _files.get(path, {})
+	if info.is_empty():
+		return {}
+	var state: Variant = info.get("stage_state", null)
+	if typeof(state) != TYPE_DICTIONARY:
+		state = _new_stage_state()
+		info["stage_state"] = state
+	return state
+
+
+func _reset_job_stage_state(path: String) -> void:
+	var info: Dictionary = _files.get(path, {})
+	if info.is_empty():
+		return
+	info["stage_state"] = _new_stage_state()
+
+
+func _complete_job_stage_state(path: String) -> void:
+	var state := _stage_state_for(path)
+	if state.is_empty():
+		return
+	var values: Dictionary = state["values"]
+	var tooltips: Dictionary = state["tooltips"]
+	var seen: Dictionary = state["seen"]
 	for phase in STAGE_ORDER:
 		var name := str(phase)
 		var label := str(STAGE_TEXT.get(name, name))
-		if bool(_stage_seen.get(name, false)):
-			_set_stage_bar(name, 100.0, "%s：已完成" % label)
+		if bool(seen.get(name, false)):
+			values[name] = 100.0
+			tooltips[name] = "%s：已完成" % label
 		else:
-			_set_stage_bar(name, 0.0, "%s：未运行" % label)
-	_stage_seen.clear()
+			values[name] = 0.0
+			tooltips[name] = "%s：未运行" % label
+	seen.clear()
+
+
+func _display_stage_path() -> String:
+	if not _selected_path.is_empty() and _files.has(_selected_path):
+		return _selected_path
+	if not _follow_path.is_empty() and _files.has(_follow_path):
+		return _follow_path
+	return ""
+
+
+func _refresh_stage_display() -> void:
+	var displayed := _display_stage_path()
+	_progress_path = displayed
+	var state: Dictionary = {}
+	if not displayed.is_empty():
+		state = _stage_state_for(displayed)
+	var values: Dictionary = state.get("values", {})
+	var tooltips: Dictionary = state.get("tooltips", {})
+	for phase in STAGE_ORDER:
+		var name := str(phase)
+		var label := str(STAGE_TEXT.get(name, name))
+		_set_stage_bar(
+				name,
+				float(values.get(name, 0.0)),
+				str(tooltips.get(name, "%s：未开始" % label)))
+
+
+func _on_table_item_selected(item: TreeTableItem) -> void:
+	var path := ""
+	if item != null and typeof(item.get_metadata()) == TYPE_STRING:
+		path = str(item.get_metadata())
+	if not _files.has(path):
+		path = ""
+	_selected_path = path
+	_refresh_stage_display()
 
 
 func _show_stage_progress(
@@ -358,23 +425,43 @@ func _show_stage_progress(
 	var current := STAGE_ORDER.find(phase)
 	if current < 0:
 		return
-	if _progress_path != path:
-		_stage_seen.clear()
-	_progress_path = path
+	var state := _stage_state_for(path)
+	if state.is_empty():
+		return
+	var values: Dictionary = state["values"]
+	var tooltips: Dictionary = state["tooltips"]
+	var seen: Dictionary = state["seen"]
 	for index in range(STAGE_ORDER.size()):
 		var name := str(STAGE_ORDER[index])
 		var label := str(STAGE_TEXT.get(name, name))
 		if index < current:
-			_stage_seen[name] = true
-			_set_stage_bar(name, 100.0, "%s：已完成" % label)
+			seen[name] = true
+			values[name] = 100.0
+			tooltips[name] = "%s：已完成" % label
 		elif index == current:
-			_stage_seen[name] = true
+			seen[name] = true
 			var value := clampf(phase_percent, 0.0, 100.0)
 			var tip := message if not message.is_empty() else "%s：%d%%" % [
 					label, int(round(value))]
-			_set_stage_bar(name, value, tip)
+			values[name] = value
+			tooltips[name] = tip
 		else:
-			_set_stage_bar(name, 0.0, "%s：未开始" % label)
+			values[name] = 0.0
+			tooltips[name] = "%s：未开始" % label
+	# Keep the unselected fallback on the latest stage-relevant update without
+	# disturbing the bars while another row is selected.
+	_follow_path = path
+	if _selected_path.is_empty() or _selected_path == path:
+		_refresh_stage_display()
+
+
+func _mark_job_queued(path: String) -> void:
+	_reset_job_stage_state(path)
+	if _selected_path == path:
+		_refresh_stage_display()
+	elif _selected_path.is_empty() and (_follow_path.is_empty() or _follow_path == path):
+		_follow_path = path
+		_refresh_stage_display()
 
 
 func _set_row_actions(path: String) -> void:
@@ -465,6 +552,7 @@ func _start_file(path: String) -> void:
 	info["progress_message"] = "正在排队"
 	_set_status(path, JntProto.STATUS_QUEUED)
 	_set_progress(path, 0.0, "正在排队")
+	_mark_job_queued(path)
 	_set_row_actions(path)
 	_refresh_buttons()
 	NetClient.send_command(JntProto.CMD_JOB_START, {
@@ -513,8 +601,11 @@ func _remove_file(path: String) -> void:
 	var item: TreeTableItem = info["item"]
 	item.remove()
 	_files.erase(path)
-	if _progress_path == path:
-		_reset_stage_progress()
+	if _selected_path == path:
+		_selected_path = ""
+	if _follow_path == path:
+		_follow_path = ""
+	_refresh_stage_display()
 	_refresh_buttons()
 	_refresh_summary()
 
@@ -556,7 +647,9 @@ func _on_clear_all() -> void:
 		var item: TreeTableItem = info["item"]
 		item.remove()
 	_files.clear()
-	_reset_stage_progress()
+	_selected_path = ""
+	_follow_path = ""
+	_refresh_stage_display()
 	_clear_log()
 	_refresh_buttons()
 	_refresh_summary()
@@ -606,8 +699,7 @@ func _on_job_status(path: String, status: String) -> void:
 			_refresh_buttons()
 	if status == JntProto.STATUS_QUEUED:
 		_set_progress(path, 0.0, "正在排队")
-		if _progress_path.is_empty():
-			_reset_stage_progress()
+		_mark_job_queued(path)
 	_set_status(path, status)
 
 
@@ -630,22 +722,20 @@ func _on_job_finished(path: String, ok: bool, cancelled: bool, output_dir: Strin
 	if not output_dir.is_empty():
 		info["output_dir"] = output_dir
 	if cancelled:
+		_reset_job_stage_state(path)
 		_set_status(path, JntProto.STATUS_CANCELLED)
-		if _progress_path.is_empty() or _progress_path == path:
-			_reset_stage_progress()
 	elif ok:
+		_complete_job_stage_state(path)
 		_set_progress(path, 100.0, "处理完成")
 		_set_status(path, JntProto.STATUS_DONE)
-		if _progress_path.is_empty() or _progress_path == path:
-			_complete_seen_stages()
-			_progress_path = ""
 		if not output_dir.is_empty():
 			var item: TreeTableItem = info["item"]
 			item.set_cell_tooltip(COL_PROGRESS, "输出文件夹：%s" % output_dir)
 	else:
+		_reset_job_stage_state(path)
 		_set_status(path, JntProto.STATUS_ERROR)
-		if _progress_path.is_empty() or _progress_path == path:
-			_reset_stage_progress()
+	if _selected_path == path or (_selected_path.is_empty() and _follow_path == path):
+		_refresh_stage_display()
 	_set_row_actions(path)
 	_refresh_buttons()
 	_refresh_summary()
@@ -658,6 +748,7 @@ func _on_backend_disconnected() -> void:
 		if not bool(info["active"]):
 			continue
 		info["active"] = false
+		_reset_job_stage_state(str(path))
 		_set_status(str(path), JntProto.STATUS_DISCONNECTED)
 		_set_row_actions(str(path))
 		reset += 1
@@ -668,7 +759,7 @@ func _on_backend_disconnected() -> void:
 				"与后端的连接断开；%d 个进行中的任务已标记为「连接中断」，重连后可重试" % reset)
 	else:
 		_append_log("system", "WARNING", "与后端的连接断开；正在等待自动重连")
-	_reset_stage_progress()
+	_refresh_stage_display()
 
 
 # ================================================================ 日志

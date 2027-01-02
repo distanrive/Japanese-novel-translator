@@ -21,6 +21,7 @@ from .config import (
     resolve_api_key,
     resolve_paragraph_merge_api_key,
 )
+from .concurrency import make_request_limiter
 from .document import DocumentBuildError, build_document
 from .errors import MissingApiKeyError, PipelineCancelled, StageError
 from .exporter import export_book
@@ -97,6 +98,7 @@ from .utils import atomic_write_json, atomic_write_text, read_json, safe_stem, u
 
 ProgressCallback = Callable[[str, int, int, str], None]
 LogCallback = Callable[[str, str], None]
+OcrOrganizedCallback = Callable[[], None]
 OcrEngineFactory = Callable[[Any], Any]
 _ACTIVE_LOG_DIRS: set[Path] = set()
 _ACTIVE_LOG_LOCK = threading.Lock()
@@ -456,6 +458,7 @@ def run_pipeline(
     export_only: bool = False,
     progress_callback: ProgressCallback | None = None,
     log_callback: LogCallback | None = None,
+    ocr_organized_callback: OcrOrganizedCallback | None = None,
     stop_event: threading.Event | None = None,
     api_key: str | None = None,
     client: Any | None = None,
@@ -1258,6 +1261,11 @@ def run_pipeline(
     )
     reporter.progress("clean", 1, 1, "文本整理完成")
     parse_stage.finish()
+    # OCR and the parsed-document cleanup are complete.  A multi-book
+    # scheduler may now start the next book's OCR while this worker continues
+    # with the optional glossary, translation, merge and export stages.
+    if ocr_organized_callback is not None:
+        ocr_organized_callback()
 
     # ---------------------------------------------- machine snapshot for reuse
     # Normal and translate-only runs never read a prior snapshot: it is a
@@ -1389,6 +1397,7 @@ def run_pipeline(
                     max_retry_wait_seconds=settings.max_retry_wait_seconds,
                     stop_event=stop_event,
                     on_log=lambda message: reporter.log(message, "WARN"),
+                    limiter=make_request_limiter(int(config.api.max_concurrency)),
                 )
                 owned_merge_client = True
         try:

@@ -129,6 +129,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="主翻译同时进行的请求数（1–256，默认 64；1=串行）",
     )
     parser.add_argument(
+        "--max-concurrency",
+        type=int,
+        help=(
+            "所有书本、所有 API 阶段合计的同时在途请求上限（默认 256；"
+            "flash 最大 2000，pro 最大 400；不得低于翻译/合并并发数）"
+        ),
+    )
+    parser.add_argument(
         "--reasoning-mode",
         choices=list(DEEPSEEK_REASONING_MODES),
         help="覆盖主翻译的 DeepSeek 思考设置（off 关闭；low/high/max；默认 max）",
@@ -415,8 +423,14 @@ def main(argv: list[str] | None = None) -> int:
         config.translation.max_blocks = args.max_blocks
     if args.translation_concurrency is not None:
         config.translation.concurrency = args.translation_concurrency
+    if args.max_concurrency is not None:
+        config.api.max_concurrency = args.max_concurrency
     _apply_merge_overrides(config, args)
-    config.normalize()
+    try:
+        config.normalize()
+    except ConfigError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 1
 
     glossary_code = _run_glossary_approval(args, config)
     if glossary_code is not None:
