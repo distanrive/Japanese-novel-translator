@@ -84,6 +84,7 @@ class DeliveryTests(unittest.TestCase):
         self.assertIn("GNU GENERAL PUBLIC LICENSE", (ROOT / "LICENSE").read_text(encoding="utf-8"))
         self.assertTrue((ROOT / "COPYRIGHT.md").is_file())
         self.assertTrue((ROOT / "THIRD_PARTY_NOTICES.md").is_file())
+        self.assertTrue((ROOT / "DEVELOPMENT.md").is_file())
         self.assertTrue((ROOT / "uv.lock").is_file())
         self.assertFalse((ROOT / ".github" / "workflows").exists())
 

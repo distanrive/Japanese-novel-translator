@@ -30,6 +30,7 @@ from tests.support import (
     FakeOcrEngine,
     FakeTranslationClient,
     default_test_config,
+    log_collector,
     make_book_images,
     page_lines_for_book,
 )
@@ -647,7 +648,7 @@ class GenerateGlossaryTests(unittest.TestCase):
             book_hint="book",
             client=client,
             config=AppConfig().normalize(),
-            on_log=logs.append,
+        on_log=log_collector(logs),
         )
         # Two candidates retrieved the same article through different Search
         # fragments.  The canonical URL is stored once and Fetch is never used.
@@ -977,7 +978,7 @@ class GlossaryPipelineTests(unittest.TestCase):
             client=FakeTranslationClient(),
             glossary_client=glossary_client,
             ocr_engine_factory=lambda _cfg: FakeOcrEngine(page_lines_for_book()),
-            log_callback=logs.append,
+            log_callback=log_collector(logs),
         )
         self.assertTrue(result.zh_markdown and result.zh_markdown.exists())
         self.assertEqual(glossary_client.fetched_urls, [])

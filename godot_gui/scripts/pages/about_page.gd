@@ -46,7 +46,7 @@ func _build_ui() -> void:
 	root.add_child(title)
 
 	var sub := Label.new()
-	sub.text = "日文轻小说翻译器 · 扫描图 OCR 与多 API 翻译流水线"
+	sub.text = "日文轻小说翻译器 · 扫描图 OCR 与 DeepSeek 翻译流水线"
 	sub.theme_type_variation = "Subtitle"
 	root.add_child(sub)
 
@@ -86,9 +86,8 @@ func _build_pipeline_group() -> TitledGroup:
 	group.content.add_child(box)
 
 	box.add_child(_bullet("默认用 NDLOCR-Lite 定位文本行、48px 识别模型逐行识别（保留竖排引号与标点，减少汉字误识）；在独立本地环境运行，不需要额外 OCR API 费用。"))
-	box.add_child(_bullet("2.0.0 只保留 NDLOCR-Lite 检测 + 48px 识别这一种 OCR 后端；旧版 24px 识别与 PaddleOCR 已移除。"))
 	box.add_child(_bullet("按几何位置剥离疑似振假名，过滤边缘噪声，按页面顺序重建段落与插图位置。"))
-	box.add_child(_bullet("多 API 按块翻译，附带上下文与可选术语表；包含完整性校验与 SQLite 翻译缓存。"))
+	box.add_child(_bullet("使用 DeepSeek 按块翻译，附带上下文与可选术语表；包含完整性校验与 SQLite 翻译缓存。"))
 	box.add_child(_bullet("导出日文/中文 Markdown，插图复制到资源目录并以相对路径嵌入。"))
 	box.add_child(_bullet("输出文件夹位于输入文件夹旁的「<文件夹名>_output」；中间结果与报告位于其中。"))
 	box.add_child(_bullet("「仅解析」只生成 OCR 文本与日文 Markdown，不调用翻译 API。"))

@@ -195,7 +195,7 @@ func _audit(page: Control, label: String) -> void:
 
 	# ---- Fixed two-column numeric grid: every row/column has the same geometry.
 	var grids: Array = _with_meta(page, "config_grid")
-	_check(grids.size() == 4, prefix + "expected 4 numeric grids, got %d" % grids.size())
+	_check(grids.size() == 5, prefix + "expected 5 numeric grids, got %d" % grids.size())
 	var column_xs: Array = []
 	var column_width := -1.0
 	for grid in grids:

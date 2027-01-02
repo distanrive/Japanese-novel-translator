@@ -24,7 +24,7 @@ from .glossary_candidates import (
     write_glossary_candidates,
 )
 from .ndlocr48_setup import ocr48_status, prepare_ndlocr48
-from .pipeline import run_pipeline
+from .pipeline import append_fatal_error_log, run_pipeline
 from .quality import QualityGateError
 from .reasoning import DEEPSEEK_REASONING_MODES
 
@@ -73,6 +73,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--ndlocr48-device",
         choices=["auto", "cpu", "cuda"],
         help="NDLOCR+48px 识别设备：auto（默认）/cpu/cuda",
+    )
+    parser.add_argument(
+        "--ocr-concurrency",
+        type=int,
+        metavar="N",
+        help="同书 OCR 同时运行的本地识别进程数（1–4，默认 1；1=串行；大于 1 为实验性设置，仅在本机实测更快时使用）",
     )
     parser.add_argument(
         "--model",
@@ -383,6 +389,8 @@ def main(argv: list[str] | None = None) -> int:
         config.ocr.ndlocr48_python = args.ndlocr48_python
     if args.ndlocr48_device:
         config.ocr.ndlocr48_device = args.ndlocr48_device
+    if args.ocr_concurrency is not None:
+        config.ocr.concurrency = args.ocr_concurrency
     if args.strict:
         config.ocr.strict_gate = True
     if args.glossary:
@@ -449,9 +457,13 @@ def main(argv: list[str] | None = None) -> int:
             reuse_ocr=args.reuse_ocr,
             translate_only=args.translate_only,
             export_only=args.export_only,
-            log_callback=lambda message: print(message, flush=True),
+            log_callback=lambda message, level="INFO": print(
+                message if level == "INFO" else f"[{level}] {message}",
+                flush=True,
+            ),
         )
     except QualityGateError as exc:
+        append_fatal_error_log(output_dir, exc, input_dir=input_dir)
         print(f"\n{exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
@@ -461,6 +473,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"错误：{exc}", file=sys.stderr)
         return 1
     except Exception as exc:  # noqa: BLE001 - concise CLI error
+        append_fatal_error_log(output_dir, exc, input_dir=input_dir)
         print(f"错误：{exc}", file=sys.stderr)
         if args.debug:
             traceback.print_exc()

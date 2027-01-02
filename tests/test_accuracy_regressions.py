@@ -487,8 +487,17 @@ class TargetedRepairTests(unittest.TestCase):
             log = (output_dir / "work" / "logs" / "run.log").read_text(
                 encoding="utf-8"
             )
+            detail = (output_dir / "work" / "logs" / "run_detail.log").read_text(
+                encoding="utf-8"
+            )
+            # Term-bearing per-item details stay off the default/GUI log; it
+            # receives one aggregate warning per affected chunk instead.
+            self.assertEqual(log.count("译文一致性待复核："), 1)
+            self.assertIn("剩余 1 项", log)
+            self.assertNotIn("例語", log)
+            self.assertNotIn("示例词", log)
             self.assertEqual(
-                log.count("译文一致性待复核：段落 1："), 1
+                detail.count("译文一致性待复核：段落 1："), 1
             )
 
 

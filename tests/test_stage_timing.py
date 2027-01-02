@@ -11,6 +11,7 @@ from tests.support import (
     FakeOcrEngine,
     FakeTranslationClient,
     default_test_config,
+    log_collector,
     make_book_images,
     page_lines_for_book,
 )
@@ -51,7 +52,7 @@ class StageTimingLogTests(unittest.TestCase):
                 [json.dumps({"work_hint": "", "candidates": []}, ensure_ascii=False)]
             ),
             paragraph_merge_client=FakeMergeClient(),
-            log_callback=logs.append,
+            log_callback=log_collector(logs),
             ocr_engine_factory=lambda _cfg: self.engine,
         )
         self.assertTrue(result.zh_markdown and result.zh_markdown.exists())
@@ -63,19 +64,15 @@ class StageTimingLogTests(unittest.TestCase):
             "段落合并",
             "导出 Markdown 与插图",
         ]
-        start_re = re.compile(
-            r"^阶段开始：.+（\d{2}:\d{2}:\d{2}）$"
-        )
-        end_re = re.compile(
-            r"^阶段结束：.+（\d{2}:\d{2}:\d{2}，用时 .+）$"
-        )
+        start_re = re.compile(r"^阶段开始：.+$")
+        end_re = re.compile(r"^阶段结束：.+，用时 .+$")
         positions: list[int] = []
         for stage in stages:
             start_line = next(
-                line for line in logs if line.startswith(f"阶段开始：{stage}（")
+                line for line in logs if line == f"阶段开始：{stage}"
             )
             end_line = next(
-                line for line in logs if line.startswith(f"阶段结束：{stage}（")
+                line for line in logs if line.startswith(f"阶段结束：{stage}，")
             )
             self.assertRegex(start_line, start_re)
             self.assertRegex(end_line, end_re)
@@ -93,13 +90,17 @@ class StageTimingLogTests(unittest.TestCase):
         )
         self.assertGreater(logs.index(total_lines[0]), max(positions))
         # The GUI/CLI callback gets the same stage lines that are written to
-        # run.log; only the file adds its own leading [HH:MM:SS] stamp.
+        # run.log; only the file adds its leading [HH:MM:SS] LEVEL stamp.
         log_text = (self.output_dir / "work" / "logs" / "run.log").read_text(
             encoding="utf-8"
         )
+        detail_text = (
+            self.output_dir / "work" / "logs" / "run_detail.log"
+        ).read_text(encoding="utf-8")
         for line in logs:
             if line.startswith("阶段开始：") or line.startswith("阶段结束："):
                 self.assertIn(line, log_text)
+                self.assertIn(line, detail_text)
 
 
 if __name__ == "__main__":

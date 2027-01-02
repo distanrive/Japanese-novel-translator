@@ -11,7 +11,7 @@ config_version=5
 [application]
 
 config/name="日文轻小说翻译器"
-config/description="日文扫描图 -> OCR -> 多 API 翻译 -> 带插图的 Markdown（Godot 前端 + Python 后端）"
+config/description="日文扫描图 -> OCR -> DeepSeek 翻译 -> 带插图的 Markdown（Godot 前端 + Python 后端）"
 config/icon="res://icon.png"
 config/windows_native_icon="res://icon.ico"
 run/main_scene="res://scenes/app.tscn"

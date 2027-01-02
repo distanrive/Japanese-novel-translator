@@ -144,6 +144,8 @@ class BackendHelperTests(unittest.TestCase):
         self.assertGreater(backend._phase_percent("glossary", 1, 1), 66.0)
         self.assertGreaterEqual(backend._phase_percent("translate", 0, 1), backend._phase_percent("glossary", 1, 1))
         self.assertGreater(backend._phase_percent("translate", 1, 1), backend._phase_percent("glossary", 1, 1))
+        self.assertEqual(backend._phase_percent("merge", 0, 1), 94.0)
+        self.assertEqual(backend._phase_percent("merge", 1, 2), 94.0)
         self.assertEqual(backend._phase_percent("export", 1, 1), 99.0)
         self.assertEqual(backend._phase_percent("done", 1, 1), 100.0)
 
@@ -185,6 +187,61 @@ class JobManagerRobustnessTests(unittest.IsolatedAsyncioTestCase):
                 return
             await asyncio.sleep(0.01)
         self.fail("timed out waiting for job state")
+
+    async def test_debug_logs_are_not_broadcast_to_gui(self) -> None:
+        hub = _RecordingHub()
+        manager = self.backend.JobManager(hub)
+        job = self.backend.Job(
+            "book", self.root / "book", self.root / "out", {}
+        )
+        await manager._log(job, "DEBUG", "routine noise")
+        await manager._log(job, "WARN", "visible warning")
+        self.assertEqual(
+            [(event["level"], event["line"]) for event in hub.events],
+            [("WARN", "visible warning")],
+        )
+
+    async def test_job_progress_reports_stage_percent_without_changing_total(self) -> None:
+        hub = _RecordingHub()
+        manager = self.backend.JobManager(hub)
+        job = self.backend.Job(
+            "book", self.root / "book", self.root / "out", {}
+        )
+        await manager._handle_event(
+            job,
+            json.dumps(
+                {
+                    "kind": "progress",
+                    "phase": "translate",
+                    "current": 1,
+                    "total": 1,
+                    "message": "翻译完成",
+                }
+            ),
+        )
+        await manager._handle_event(
+            job,
+            json.dumps(
+                {
+                    "kind": "progress",
+                    "phase": "merge",
+                    "current": 1,
+                    "total": 2,
+                    "message": "段落合并 1 / 2 批",
+                }
+            ),
+        )
+        progress_events = [
+            event for event in hub.events if event.get("type") == "job_progress"
+        ]
+        self.assertEqual(len(progress_events), 2)
+        self.assertEqual(progress_events[0]["phase"], "translate")
+        self.assertEqual(progress_events[0]["phase_percent"], 100.0)
+        self.assertEqual(progress_events[1]["phase"], "merge")
+        self.assertEqual(progress_events[1]["phase_percent"], 50.0)
+        # The queue column's overall percentage stays at 94% during merge.
+        self.assertEqual(progress_events[1]["percent"], 94.0)
+        self.assertEqual(job.row_status, "translate")
 
     async def test_queued_job_uses_enqueue_time_config_snapshot(self) -> None:
         hub = _RecordingHub()

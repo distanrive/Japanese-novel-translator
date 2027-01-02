@@ -46,7 +46,7 @@ from .reasoning import (
 )
 
 ProgressCallback = Callable[[int, int, str], None]
-LogCallback = Callable[[str], None]
+LogCallback = Callable[..., None]
 
 _CTX_IMAGE_BREAK = "【上下文场景分隔：插图】"
 _CTX_HEADING = "【上下文标题】"
@@ -298,10 +298,30 @@ class TranslationService:
         self._fingerprint_locks_guard = threading.Lock()
 
     # ---------------------------------------------------------------- helpers
-    def _log(self, message: str) -> None:
+    def _log(
+        self, message: str, level: str = "INFO", detail: bool = False
+    ) -> None:
         if self.on_log:
             with self._log_lock:
-                self.on_log(message)
+                self.on_log(message, level, detail)
+
+    def _log_unresolved(self, label: str, messages: list[str]) -> None:
+        """Full unresolved issue details are term-bearing; keep them local.
+
+        The default/GUI log only gets an aggregate count.  The full messages
+        still flow into ``TranslationSummary.consistency_unresolved`` and the
+        translation audit report, and the per-item lines go to run_detail.log.
+        """
+
+        if not messages:
+            return
+        for message in messages:
+            self._log(f"译文一致性待复核：{message}", detail=True)
+        self._log(
+            f"译文一致性待复核：{label} 剩余 {len(messages)} 项；"
+            "完整明细见 run_detail.log 与 translation_audit 报告",
+            "WARN",
+        )
 
     def _record_cache_hit(self) -> None:
         with self._stats_lock:
@@ -428,7 +448,8 @@ class TranslationService:
         issue_messages = self._issue_messages(issues)
         self._log(
             f"{label}：一致性检查发现 {len(issue_messages)} 处问题，"
-            f"定向重译 {len(flagged_positions)} 个段落"
+            f"定向重译 {len(flagged_positions)} 个段落",
+            detail=True,
         )
         repair_blocks = [blocks[position] for position in flagged_positions]
         repair_texts = [block.text for block in repair_blocks]
@@ -478,20 +499,23 @@ class TranslationService:
         except Exception as exc:  # noqa: BLE001 - keep the already valid translation
             self._log(
                 f"{label}：一致性定向重译请求失败，保留原译文："
-                f"{type(exc).__name__}: {exc}"
+                f"{type(exc).__name__}: {exc}",
+                "WARN",
             )
             return list(translated), issues, 0
         parsed, parse_errors = parse_marked_blocks(raw, len(repair_blocks))
         if parsed is None:
             self._log(
-                f"{label}：一致性定向重译输出格式未通过（{'; '.join(parse_errors)}），保留原译文"
+                f"{label}：一致性定向重译输出格式未通过（{'; '.join(parse_errors)}），保留原译文",
+                "WARN",
             )
             return list(translated), issues, 0
         repair_audit = audit_blocks(repair_texts, parsed)
         if not repair_audit.passed:
             self._log(
                 f"{label}：一致性定向重译未通过基础校验"
-                f"（{'; '.join(repair_audit.flags)}），保留原译文"
+                f"（{'; '.join(repair_audit.flags)}），保留原译文",
+                "WARN",
             )
             return list(translated), issues, 0
         candidate = list(translated)
@@ -501,7 +525,8 @@ class TranslationService:
         if not final_audit.passed:
             self._log(
                 f"{label}：一致性定向重译合并后未通过基础校验"
-                f"（{'; '.join(final_audit.flags)}），保留原译文"
+                f"（{'; '.join(final_audit.flags)}），保留原译文",
+                "WARN",
             )
             return list(translated), issues, 0
         candidate_issues = self._consistency_issues(blocks, candidate)
@@ -522,13 +547,17 @@ class TranslationService:
                 candidate[position] = translated[position]
         before_count = sum(len(items) for items in issues.values())
         if not accepted:
-            self._log(f"{label}：一致性定向重译没有逐块改善问题，保留原译文")
+            self._log(
+                f"{label}：一致性定向重译没有逐块改善问题，保留原译文",
+                detail=True,
+            )
             return list(translated), issues, 0
         candidate_issues = self._consistency_issues(blocks, candidate)
         after_count = sum(len(items) for items in candidate_issues.values())
         if after_count >= before_count:
             self._log(
-                f"{label}：一致性定向重译未减少问题（{before_count}→{after_count}），保留原译文"
+                f"{label}：一致性定向重译未减少问题（{before_count}→{after_count}），保留原译文",
+                detail=True,
             )
             return list(translated), issues, 0
         changed = sum(
@@ -536,7 +565,8 @@ class TranslationService:
         )
         self._log(
             f"{label}：一致性定向重译完成，修正 {changed} 个段落，"
-            f"问题 {before_count}→{after_count}"
+            f"问题 {before_count}→{after_count}",
+            detail=True,
         )
         return candidate, candidate_issues, changed
 
@@ -630,19 +660,20 @@ class TranslationService:
                 cached_issues = self._consistency_issues(blocks, cached)
                 if not cached_issues:
                     self._record_cache_hit()
-                    self._log(f"{label}：使用已缓存译文")
+                    self._log(f"{label}：使用已缓存译文", detail=True)
                     return _ChunkTranslation(cached, True)
                 unresolved = self._issue_messages(cached_issues)
                 if cached_metadata.get("consistency_reviewed"):
                     self._record_cache_hit()
                     self._log(
-                        f"{label}：使用已缓存译文（保留 {len(unresolved)} 项一致性待复核）"
+                        f"{label}：使用已缓存译文（保留 {len(unresolved)} 项一致性待复核）",
+                        detail=True,
                     )
-                    for message in unresolved:
-                        self._log(f"译文一致性待复核：{message}")
+                    self._log_unresolved(label, unresolved)
                     return _ChunkTranslation(cached, True, 0, unresolved)
                 self._log(
-                    f"{label}：缓存译文存在一致性待复核项，进入定向修正"
+                    f"{label}：缓存译文存在一致性待复核项，进入定向修正",
+                    detail=True,
                 )
                 chosen, remaining, repaired_count = self._repair_consistency(
                     blocks,
@@ -676,12 +707,14 @@ class TranslationService:
                             "consistency_remaining": len(unresolved),
                         },
                     )
-                for message in unresolved:
-                    self._log(f"译文一致性待复核：{message}")
+                self._log_unresolved(label, unresolved)
                 return _ChunkTranslation(
                     chosen, False, repaired_count, unresolved
                 )
-            self._log(f"{label}：缓存译文未通过校验（{'; '.join(cached_audit.flags)}），重新翻译")
+            self._log(
+                f"{label}：缓存译文未通过校验（{'; '.join(cached_audit.flags)}），重新翻译",
+                "WARN",
+            )
 
         prompt = build_user_prompt(
             source_texts,
@@ -708,7 +741,9 @@ class TranslationService:
                 raw = self._complete(self.prompt.system_prompt, request_prompt)
             except ResponseTruncated as exc:
                 if len(blocks) > 1:
-                    self._log(f"{label}：输出被截断，拆分为更小段落重试")
+                    self._log(
+                        f"{label}：输出被截断，拆分为更小段落重试", "WARN"
+                    )
                     return self._split_and_translate(
                         blocks,
                         context_before,
@@ -723,7 +758,10 @@ class TranslationService:
             parsed, parse_errors = parse_marked_blocks(raw, len(blocks))
             if parsed is None:
                 problems = parse_errors
-                self._log(f"{label}：输出格式校验未通过（{'; '.join(parse_errors)}）")
+                self._log(
+                    f"{label}：输出格式校验未通过（{'; '.join(parse_errors)}）",
+                    "WARN",
+                )
                 continue
             audit = audit_blocks(source_texts, parsed)
             if audit.passed:
@@ -763,16 +801,19 @@ class TranslationService:
                             "consistency_remaining": len(unresolved),
                         },
                     )
-                for message in unresolved:
-                    self._log(f"译文一致性待复核：{message}")
+                self._log_unresolved(label, unresolved)
                 return _ChunkTranslation(
                     chosen, False, repaired_count, unresolved
                 )
             problems = audit.flags
-            self._log(f"{label}：译后校验未通过（{'; '.join(audit.flags)}）")
+            self._log(
+                f"{label}：译后校验未通过（{'; '.join(audit.flags)}）", "WARN"
+            )
 
         if len(blocks) > 1:
-            self._log(f"{label}：两次校验仍未通过，拆分为更小段落重试")
+            self._log(
+                f"{label}：两次校验仍未通过，拆分为更小段落重试", "WARN"
+            )
             return self._split_and_translate(
                 blocks,
                 context_before,
@@ -1014,14 +1055,16 @@ class TranslationService:
                     for block, text in zip(chunk, translated):
                         block.translated = text
                     self._log(
-                        f"翻译完成 {index}/{len(chunks)}：{self._chunk_label(chunk)}，"
+                        f"第 {index} 个分块完成（累计 {completed + 1}/{len(chunks)}）："
+                        f"{self._chunk_label(chunk)}，"
                         f"字符 {audit.source_chars}→{audit.translation_chars}"
                         + ("（缓存）" if result.used_cache else "")
                         + (
                             f"，一致性定向修正 {result.consistency_repaired} 段"
                             if result.consistency_repaired
                             else ""
-                        )
+                        ),
+                        detail=True,
                     )
                     rows_by_index[index] = self._chunk_report(
                         index, chunk, audit, result
@@ -1053,7 +1096,8 @@ class TranslationService:
                 ):
                     self._log(
                         f"翻译分块 {index}/{len(chunks)} 失败："
-                        f"{type(error).__name__}: {error}"
+                        f"{type(error).__name__}: {error}",
+                        "ERROR",
                     )
             raise errors_by_index[first_index]
         rows = [rows_by_index[index] for index in range(1, len(chunks) + 1)]

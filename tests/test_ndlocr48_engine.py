@@ -13,6 +13,7 @@ import numpy as np
 from novel_translator.config import AppConfig
 from novel_translator.ndlocr48_engine import (
     NDLOCR48OcrEngine,
+    NDLOCR48WorkerError,
     default_ndlocr48_venv,
     lines_from_ndlocr_json,
     normalize_ocr48_device,
@@ -270,6 +271,37 @@ class NDLOCR48EngineProtocolTests(unittest.TestCase):
                 lines = engine.recognize(image)
                 self.assertEqual([line.text for line in lines], ["「テスト」"])
                 self.assertEqual(engine.device, "auto")
+                self.assertEqual(engine.actual_device, "cpu")
+            finally:
+                engine.close()
+
+    def test_worker_exit_is_classified_as_fatal_engine_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            worker = Path(tmp) / "worker.py"
+            worker.write_text(
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "print(json.dumps({'ready': True, 'device': 'cpu'}), flush=True)",
+                        "raw = sys.stdin.readline()",
+                        "sys.exit(7)",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            image = Path(tmp) / "page.png"
+            image.write_bytes(b"not an image; the fake worker does not read it")
+            engine = NDLOCR48OcrEngine(
+                python_executable=Path(sys.executable),
+                worker_path=worker,
+                timeout_seconds=10,
+                ready_timeout_seconds=10,
+            )
+            try:
+                with self.assertRaises(NDLOCR48WorkerError) as context:
+                    engine.recognize(image)
+                self.assertTrue(context.exception.engine_fatal)
+                self.assertIn("工作进程", str(context.exception))
             finally:
                 engine.close()
 

@@ -36,6 +36,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.api.model, "deepseek-flash")
         self.assertEqual(config.ocr.backend, "ndlocr48")
         self.assertEqual(config.ocr.ndlocr48_device, "auto")
+        self.assertEqual(config.ocr.concurrency, 1)
         self.assertEqual(config.api.reasoning_mode, "max")
         self.assertEqual(config.api.max_output_tokens, 65536)
         self.assertEqual(config.translation.max_source_chars, 9000)
@@ -97,6 +98,7 @@ class ConfigTests(unittest.TestCase):
                         "ocr": {
                             "backend": "not-a-backend",
                             "ndlocr48_device": "USB",
+                            "concurrency": 99,
                             "confidence_threshold": 4,
                             "text_ratio_threshold": 0,
                             "min_reference_chars": 1,
@@ -120,6 +122,7 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(config.api.retries, 0)
             self.assertEqual(config.ocr.backend, "ndlocr48")
             self.assertEqual(config.ocr.ndlocr48_device, "auto")
+            self.assertEqual(config.ocr.concurrency, 4)
             self.assertEqual(config.ocr.text_ratio_threshold, 0.05)
             self.assertEqual(config.ocr.confidence_threshold, 1.0)
             self.assertEqual(config.ocr.min_reference_chars, 20)

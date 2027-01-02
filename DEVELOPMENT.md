@@ -1,0 +1,438 @@
+# 开发文档（Japanese Novel Translator）
+
+本文承接实现细节、完整配置与 CLI 参考。面向新用户的介绍、安装步骤、输出与排障见 [`README.md`](README.md)。
+
+## 1. 架构概览
+
+- **桌面界面**：Godot 4.7 工程 `godot_gui/`。入口场景 `scenes/app.tscn`，页面在 `scripts/pages/`，主题与控件在 `scripts/theme/`、`scripts/ui/`。
+- **本地后端**：`godot_gui/backend/main.py`，通过本机 WebSocket（默认 `127.0.0.1:8765`）接收前端命令，持有配置与 DPAPI 密钥，串行排队作业，并为每个文件夹启动一个 `novel_translator.godot_worker` 子进程。
+- **核心流水线**：`novel_translator/pipeline.py` 的 `run_pipeline()`，依次执行图片扫描、OCR、质量检查、文本清理与段落重建、自动术语表、翻译、可选段落合并和 Markdown 导出。
+- **本地 OCR**：`novel_translator/ndlocr48_engine.py`、`ndlocr48_worker.py`、`ocr48_runtime.py`。检测/版面/读序来自 NDLOCR-Lite，文本行识别来自 48px AR 模型；两者运行在独立的 `.cache/ndlocr48-venv` 中。
+- **命令行**：`main.py` → `novel_translator/cli.py`。
+
+主环境只保留 httpx、Pillow、python-dotenv、numpy、websockets 等最小依赖；PyTorch、ONNX Runtime、NDLOCR-Lite、48px 权重都在独立 OCR 环境与缓存中。
+
+## 2. 处理流程
+
+```text
+输入文件夹（只扫描第一层图片）
+  │
+  ├─ 1. 图片扫描与页面分类
+  │     文件名命中可配置过滤词库优先；第一页默认作为封面；
+  │     其余页面在 OCR 后用文字密度、置信度和图像统计分类。
+  │
+  ├─ 2. 本地 OCR（NDLOCR-Lite 检测 + 48px 识别）
+  │     K 个常驻完整 OCR worker（K=ocr.concurrency，默认 1，最大 4）；
+  │     主进程动态派发页、唯一写 ocr_raw/manifest/日志；
+  │     输出保留每行坐标、置信度与后端原始读序（source_index）。
+  │
+  ├─ 3. 文本清理与段落重建
+  │     移除明确页码与多页重复的短页眉/页脚；过滤低置信 ASCII 噪声；
+  │     合并被拆开的标点框；保守校正日文 OCR；按缩进/短列/引号重建段落；
+  │     仅在局部几何证据充分时剥离疑似振假名；跨页未结束句子自动合并。
+  │
+  ├─ 4. 自动术语表生成（解析后、翻译前；可关闭）
+  │     本地解析正文 + 仅日文/中文维基百科 → generated_glossary.json + 证据报告。
+  │
+  ├─ 5. DeepSeek 翻译
+  │     正文段落按字符数/块数切分；逐块标记 [BLK:n]；确定性校验后定向修正；
+  │     分块按 translation.concurrency 有界并发；逐块写入 SQLite 缓存。
+  │
+  ├─ 6. 可选段落合并（默认关闭）
+  │     仅对连续非标题正文块返回分组；按批次并发；失败批回退原段落。
+  │
+  └─ 7. Markdown 导出
+        同时生成日文与中文 Markdown、插图资源、报告与机器译文快照。
+```
+
+阶段之间仍按书串行。单个任务内的并发只发生在 OCR 页级、翻译分块级和段落合并批次级；不同文件夹在 GUI/CLI 中仍由后端串行排队。
+
+## 3. OCR 子系统
+
+### 3.1 唯二后端与运行环境
+
+产品只支持 `ocr.backend="ndlocr48"`（配置、CLI、GUI、`ocr_signature` 均固定）：
+
+- 检测/版面/读序：NDLOCR-Lite 2.0.0，ONNX Runtime CPU，`deim-261124`。
+- 行识别：manga-image-translator 35bb0de 的 48px AR 模型（PyTorch，`auto` 时 CUDA 可用则用 GPU，否则 CPU）。
+- 独立环境默认 `.cache/ndlocr48-venv/`，由 `scripts/install_ndlocr48.py` 创建；检测模型缓存位于 `%LOCALAPPDATA%/ndlocr-lite/models/v2`；48px 权重/字典在 `.cache/ocr48-models/`；固定上游源码在 `.cache/ocr48-upstream/`。可用 `NOVEL_TRANSLATOR_OCR48_MODEL_DIR` / `NOVEL_TRANSLATOR_OCR48_UPSTREAM_DIR` 覆盖后两者。
+
+### 3.2 当前硬编码的 48px 推理协议
+
+以下参数属于当前精度协议，不在配置、CLI、GUI 中，也不在 OCR 缓存签名中：
+
+| 参数 | 值 | 说明 |
+|---|---:|---|
+| 行图输入高度 | 48 px | 模型结构决定，不是可调超参 |
+| `chunk_size` | 16 行 | 每批最多 16 个文本行，不是 16 页 |
+| `beams_k` | 5 | beam search 宽度；当前 100 行人工 gold 的 0.228% CER 在该值下测得 |
+| `max_seq_length` | 255 | 限制单行解码长度 |
+| `pad` | 2 px | 从原页按行框外扩 2 px 裁切 |
+
+不要为了并行或提速直接改这些值；如未来开放为配置，必须纳入 OCR 缓存/算法签名并重新做 gold 回归。
+
+### 3.3 页级多进程（`ocr.concurrency`）
+
+- **配置**：`ocr.concurrency`，允许 1–4，默认且推荐 1；大于 1 为实验性设置，仅在本机实测更快时使用。配置页显示在“OCR 设置”中，CLI 用 `--ocr-concurrency N`，后端白名单包含该字段。`CONFIG_SCHEMA_VERSION` 保持 5，旧配置缺字段时取默认 1。
+- **结构**：一次解析任务内启动 `min(K, 待处理页数)` 个相互独立的 `NDLOCR48OcrEngine`（每个是完整 worker 子进程，模型各加载一次）。每个 engine 由一条专属 lane 线程调用；主线程维护动态页队列并唯一负责 `evaluate_lines`、原子写 `work/ocr_raw/page_XXXX.json`、更新并保存 manifest、写日志与进度。
+- **启动**：各 worker 的模型初始化并行执行以缩短启动时间；任一 worker 初始化失败时，关闭已成功的兄弟 worker，不创建半残池；初始化期间的取消也会清理已启动 worker。
+- **K=1**：走同一套结构但只创建一个 worker、一条 lane，保持原先的逐页串行行为与停止即停语义。
+- **结果与顺序**：页级别结果通过 `queue.Queue` 回传主线程，按页号定位目标页；manifest 页数组、`document.json` 与导出的顺序仍由 manifest 页序和页内读序决定，与完成顺序无关。
+- **页面局部失败**（worker 返回 `ok:false`，如坏图或识别异常）：
+  - `continue_on_page_error=False`（CLI 默认）：主线程立即停止派发新页，等待已在途页完成并把成功结果写入缓存，然后抛出错误；默认按页号最小的失败页报告，错误信息不确定时以 fatal 错误优先。
+  - `continue_on_page_error=True`（GUI 默认勾选）：该页 `mark_page_failed` 并写入失败报告，记录 WARN，然后在该 engine 上补一条新 lane 继续处理剩余页。
+- **环境级失败**（`NDLOCR48WorkerError`：worker 退出、响应超时、进程已关闭、无法发送请求）：`engine_fatal=True`。无论是哪种继续模式，都停止派发、关闭全部 worker、抛出错误；当前页不标记为普通失败，保持 pending 以便下次重试。页面局部识别失败仍是普通 `NDLOCR48EngineError`，两者的区别在引擎层定义。
+- **取消**：`stop_event` 置位后，各 engine 的等待逻辑抛出 `PipelineCancelled`；主线程停止派发、关闭全部 worker、等待 lane 退出；已完成的页保留，未完成页不写 done/raw。
+- **设备一致性**：引擎 ready 消息中的实际设备记录在 `actual_device`；多个 worker 设备不一致时记录 WARN；全部为 `cpu` 且 K>1 时提示 CPU 争用可能使收益有限；只要 K>1 且使用 CUDA，就记录“实验性设置、共用 GPU 可能变慢”的 WARN。`run_summary.json` 记录 `ocr.concurrency`、`ocr.workers_used`、`ocr.devices`。
+- **缓存兼容与实测**：并行只改变调度，不改变每页的输入、模型、读序或缓存格式；`ocr_signature` 不包含并发数。同一本书的 199 个 OCR 页实测（两个 worker 均报告 `cuda`）：K=2 OCR 阶段 11 分 36 秒，切回 K=1 的回归测试 OCR 阶段 7 分 45 秒（此前一次 K=1 为 7 分 54 秒），恢复到此前的串行水平；199/199 页 `ocr_raw` 完全相同。这说明当前完整 worker 池在该 GPU 上受争用影响，不能作为默认提速方案；默认保持 1。这里的真实耗时来自用户运行后的只读日志/缓存比较，不是助手的真实 OCR 调用。
+- **不做的事**：不把同一个 engine 分给多线程；不让 worker 直接写 manifest/raw；不先拆“1 检测 + N 识别”；不修改 48px 算法参数；不支持多个独立程序实例写同一输出目录。
+
+## 4. 日志与进度
+
+### 4.1 `Reporter`
+
+`novel_translator/pipeline.py` 的 `Reporter` 负责写日志、回调与进度：
+
+```python
+reporter.log(message, level="INFO", detail=False)
+reporter.detail(message, level="INFO")   # 仅 run_detail.log
+reporter.warn(message)                    # WARN，默认日志 + GUI + 明细
+reporter.error(message)                   # ERROR，默认日志 + GUI + 明细
+reporter.progress(phase, current, total, message)
+```
+
+- 默认日志 `work/logs/run.log`：只写非 `detail` 且非 `DEBUG` 的条目，格式 `[HH:MM:SS] LEVEL message`。
+- 明细日志 `work/logs/run_detail.log`：写全部条目（包括默认日志内容），用于本机完整排障。
+- 运行失败时，CLI/worker 会把未捕获异常追加到本次运行的两个日志：默认日志用脱敏文本，明细日志保留完整异常；只有本次运行已创建 `Reporter` 时才追加，避免写进旧日志。
+- 两个日志文件各自按 `runtime.log_keep` 轮转：`run_<UTC时间戳>.log` 与 `run_detail_<UTC时间戳>.log`；`keep=0` 不保留历史。
+- `log_callback(message, level)` 只接收默认日志；GUI 因此只看到阶段、聚合结果、WARN/ERROR；CLI 在 WARN/ERROR 前加 `[WARN]`/`[ERROR]` 前缀。
+- 模块级回调（`TranslationService`、`merge_paragraphs`、`generate_glossary`）使用 `on_log(message, level, detail)`，由 pipeline 直接传 `reporter.log`。`ApiClient.on_log` 保持单参数，pipeline 将其映射为 WARN。
+- 默认日志不写作品术语候选/译名修订明细和完整用户路径；运行头 `运行开始：YYYY-MM-DD HH:MM:SS（版本 X.Y.Z）` 写一次完整日期，行内使用 `HH:MM:SS`。阶段行不再重复时间，结束行只写用时。
+
+### 4.2 哪些内容属于明细
+
+- OCR：逐页完成记录（页号、文件名、分类、字符数、置信度、累计完成数）。
+- 翻译：每个分块完成记录、缓存命中、一致性检查/定向修正的过程记录；`第 N 个分块完成（累计 M/T）` 不再以完成顺序冒充累计数。
+- 段落合并：每批开始/完成（批次号、block 范围、缓存命中或用时）。
+- 自动术语表：非维基结果丢弃明细、终审修订的源词/旧译/新译明细（默认日志只留“修改 N 条”）。
+- DEBUG 条目只进入明细日志，不发送到 GUI。后端 `JobManager._log` 也会丢弃 DEBUG 级别的广播。
+
+### 4.3 GUI 进度
+
+- 后端把 worker 的 `progress` 事件按阶段换算为任务总进度（`_phase_percent`，列表百分比不变），并在 `job_progress` 中广播 `phase`、`percent`、`phase_percent`、`message`。`phase_percent` 是该阶段 `current/total` 的 0–100，独立于总进度。
+- 工作页的“进度”列继续显示总百分比与 tooltip；日志区上方只有 3 条阶段进度条：OCR、翻译、合并。当前阶段使用 `phase_percent`，先前阶段标记为完成，后续阶段置空；准备、整理、术语表、导出阶段不显示进度条。段落合并使用独立的 `merge` 阶段和合并进度条（总进度映射仍保持 94%），不会刷新翻译进度条。
+- 任务成功时只把本次实际进入过的长阶段标记完成（例如仅解析时术语表/翻译保持未运行）；取消/失败/断开/清空或下一个排队任务在首个 `progress` 前失败时复位，避免残留上一个任务的结果。其他界面改版（主题、配色、配置页分栏等）不在 2.3.0 范围内。
+
+## 5. 翻译、提示词与校验
+
+内置系统提示词与用户模板位于版本化 JSON `novel_translator/prompts/ja_zh.json`，由 `prompting.py` 校验加载；`PROMPT_VERSION`、内容 SHA-256、模板来源路径写入报告与缓存指纹。可用 `translation.prompt_path`（`--prompt`）指定自定义 JSON，用 `translation.style_notes_path`（`--style-notes`）附加项目说明/人物资料/语气表。
+
+提示词适用于任意日文轻小说，不写死作品/卷数/角色名；要求自然简体中文、保留 `[BLK:n]` 输出契约、结合命中的术语表和上下文、处理 OCR 错误/引号/称谓，并规定只有原文明示或可靠人工资料支持时才使用“他/她”。
+
+### 5.1 确定性校验
+
+| 校验 | 说明 |
+|---|---|
+| 块标记 | `[BLK:0]..[BLK:n-1]` 必须完整、顺序正确、无重复/多余块 |
+| 空块 | 译文块不能为空 |
+| 长度比例 | 译文/源文有效字符数明显过短或过长会失败 |
+| 假名残留 | 译文里假名过多会失败 |
+| 抄原文 | 检测译文是否复制了源文行 |
+| 模型说明 | 检测“以下是翻译”“如需调整”等多余文字 |
+| 异常重复 | 保守检测相邻不同原文产生完全相同的译文、连续重复句子/长 n-gram；正常拟声词/短句不误判 |
+| 中文占比 | 长译文中汉字占汉字+拉丁字母比例过低会失败 |
+
+基础校验通过后还有一层**逐块一致性修正**：保守检查未落实的术语、别名译名缺失、两个及以上假名残留、原文未出现的五字母以上小写英文词；只重发被标出的段落，修复按块验收，无法消除则保留译文并报告待复核。
+
+### 5.2 并发与缓存
+
+- `translation.concurrency`（默认 64，1–256）控制书内分块并发；调用线程只提交各分块互不重叠的 `block.translated`，报告按原分块顺序重建。
+- 相同分块指纹的并发请求按指纹串行并共享首个成功/失败结果；多个分块失败时按最小分块索引抛出，其余失败写入日志。
+- `TranslationCache` 使用 `check_same_thread=False` 的 SQLite 连接并加锁；`ApiClient` 的计数、usage、重试统计与日志回调加锁。
+- 缓存指纹包含源文、命中的术语表、模型、提示词内容与 hash、人物资料 hash、上下文段落数、思考档位等；命中缓存不发起 API 请求。
+
+### 5.3 上下文
+
+`translation.context_paragraphs` 默认 100（0–500）：对每个分块取之前最近 N 个和之后最近 N 个完整原文段落作为只读语境；不取译文、不按字符截断、不带 `[BLK:n]` 标记；遇到标题/插图带分隔标记。上下文内容和段数进入缓存指纹与报告。
+
+## 6. 自动术语表
+
+`glossary_generation.enabled` 默认开启；正常模式和“仅翻译”在解析文档生成后、翻译 API 开始前执行；“仅解析”“仅导出”跳过。
+
+1. **候选提取**：只把 `document.text_blocks()` 的日文正文送给模型；候选的 `source`/`aliases` 最终必须在解析正文中逐字（忽略空白）匹配，否则丢弃。
+2. **维基百科检索**：通过 DeepSeek Search API（`need_content=true`）检索，查询词由程序追加 `site:ja.wikipedia.org OR site:zh.wikipedia.org`，结果经过严格主机白名单；当前不调用 Fetch API。结果按 URL 缓存正文，优先每语言一页。
+3. **术语表生成**：用本地正文 + 候选 + 检索证据生成终稿，全部 `locked:false`。
+4. **一次终审核对**：只对高风险非人名类别（赛事/机构/技艺/道具等）做定向修订，程序保护人名/地名/作品名等条目；失败时回退保留初审术语表并告警。
+
+输出：`work/generated_glossary.json`、`work/reports/glossary_generation.json`、`work/reports/glossary_generation.md`。与手工术语表合并时，系列/本书术语表优先，自动条目只在所有 source/aliases 不冲突时追加。
+
+术语表生成目前是一个串行阶段（候选提取 → 逐候选检索 → 终稿生成 → 终审）；它是真实整本流程中耗时占比较高的阶段，提速方案见本地内部调研文档，不在本文档展开。
+
+## 7. 段落合并
+
+- `paragraph_merge.enabled` 默认 `false`；`batch_blocks` 默认 60，`concurrency` 默认 64（1–256）。
+- 仅把非标题连续正文块送模型，输入是已翻译文本与原始 `block_id`；标题与插图是硬边界。
+- 模型只能返回 `{"groups":[[编号,...],...]}`；程序严格校验 JSON、全覆盖、无重复/遗漏、顺序正确、组内连续；格式不对重试一次，仍失败则该批回退原段落并告警。
+- 每批开头是上一批最后一块（锚点），整批仍最多 `batch_blocks` 个编号；摘要/报告记录 `overlap_joins`。
+- 输出上限沿用 `api.max_output_tokens`（默认 65536；思考 token 计入上限）。单批截断只回退该批并继续后续批次；鉴权/额度/模型/请求错误立即停止；其他连续普通失败按原批次顺序的前缀判断，连续 2 批早停。
+- 并发下按原批次索引拼接结果；缓存写入在主线程落盘；失败批不缓存。
+- 布局保存到 `work/paragraph_layout.json` 与 `work/paragraph_layout_cache.json`；`--export-only` 只回放已有布局，不调用 API。
+
+## 8. 配置参考
+
+默认配置是项目根目录的 `config.json`（`NOVEL_TRANSLATOR_DATA_DIR` 可改变默认数据目录；CLI `--config` 或 `NOVEL_TRANSLATOR_CONFIG` 可指定路径）。示例文件 [`assets/config.example.json`](assets/config.example.json)：
+
+```json
+{
+  "schema_version": 5,
+  "api": {
+    "provider": "deepseek",
+    "protocol": "openai_chat",
+    "base_url": "https://api.deepseek.com",
+    "model": "deepseek-flash",
+    "temperature": 0.35,
+    "max_output_tokens": 65536,
+    "timeout_seconds": 180,
+    "retries": 3,
+    "max_retry_wait_seconds": 60,
+    "reasoning_mode": "max",
+    "reasoning_budget_tokens": 0
+  },
+  "ocr": {
+    "backend": "ndlocr48",
+    "ndlocr48_python": "",
+    "ndlocr48_device": "auto",
+    "concurrency": 1,
+    "confidence_threshold": 0.82,
+    "text_ratio_threshold": 0.65,
+    "min_reference_chars": 260,
+    "strip_ruby": true,
+    "ruby_width_ratio": 0.72,
+    "strict_gate": false
+  },
+  "filename_hints": {
+    "cover": ["*cover*", "hyoushi", "front", "表紙", "表纸"],
+    "illustration": ["illust", "illustration", "insert", "color", "colour", "kuchie", "*fmatter*", "口絵", "挿絵", "插画", "插图"],
+    "toc": ["toc", "contents", "mokuji", "目次"],
+    "copyright": ["copyright", "colophon", "okuduke", "奥付"],
+    "blank": ["blank", "白紙", "白纸"]
+  },
+  "translation": {
+    "max_source_chars": 9000,
+    "max_blocks": 200,
+    "concurrency": 64,
+    "context_paragraphs": 100,
+    "glossary_path": "",
+    "series_glossary_path": "",
+    "prompt_path": "",
+    "style_notes_path": "",
+    "extract_glossary": false
+  },
+  "glossary_generation": {"enabled": true},
+  "paragraph_merge": {
+    "enabled": false,
+    "api_source": "translation",
+    "provider": "deepseek",
+    "protocol": "openai_chat",
+    "base_url": "https://api.deepseek.com",
+    "model": "",
+    "reasoning_mode": "high",
+    "reasoning_budget_tokens": 0,
+    "batch_blocks": 60,
+    "concurrency": 64
+  },
+  "runtime": {"last_input_dir": "", "last_output_dir": "", "log_keep": 20}
+}
+```
+
+说明：
+
+- `api_key_encrypted` / `api.api_keys_encrypted` 由 GUI 用 DPAPI 写入，不是人工填写字段；不要手动把明文 Key 写进 JSON。
+- `api.provider`/`api.protocol` 恒为 `deepseek`/`openai_chat`；`api.model` 仅 `deepseek-flash` / `deepseek-v4-pro`；`api.reasoning_mode` 为 `off/low/high/max`（默认 `max`），同时控制主翻译与自动术语表；`api.reasoning_budget_tokens` 恒为 0（兼容旧报告字段）。
+- `ocr` 只保留 `backend`（固定 `ndlocr48`）、`ndlocr48_python`、`ndlocr48_device`、`concurrency` 与质量/报告字段 `confidence_threshold` / `text_ratio_threshold` / `min_reference_chars` / `strip_ruby` / `ruby_width_ratio` / `strict_gate`。修改 `strip_ruby`/`ruby_width_ratio` 目前不会刷新已缓存页的质量指标（已知缺陷，默认流程不触发；调整前请先了解这一点或先清空对应 OCR 缓存）。
+- `translation.concurrency` 与 `paragraph_merge.concurrency` 允许 1–256；1 为串行。`paragraph_merge.reasoning_mode` 默认 `high`，显式 `off/low/max` 保留。段落合并输出上限沿用 `api.max_output_tokens`。
+- `runtime.log_keep` 为每类日志保留的份数（含当前文件；0 不保留历史）。
+- DeepSeek 账号并发额度（`deepseek-flash` 2500 / `deepseek-v4-pro` 500，账号级）只是允许同时在途的上限，不等于单请求速率恒定；出现 429/排队/明显变慢应降低应用侧并发。
+
+### 8.1 文件名过滤词库
+
+`filename_hints` 五类按 `cover → illustration → toc → copyright → blank` 顺序匹配，先命中者优先。对去掉扩展名的文件名不区分大小写匹配：词条含 `*`/`?` 时对整个 stem 做通配；不含通配符时英文/数字按整词、日文/中文按子串。修改保存后再次运行只重算 `hint_kind` 改变的页面；分类变化会使 `--reuse-ocr` / `--translate-only` / `--export-only` 明确拒绝，需先正常运行一次。文件名词库可在 GUI 配置页逐类编辑，每类最多 200 条、单条最多 120 字符。
+
+### 8.2 API Key 处理
+
+- GUI 填写的 Key 经 Windows DPAPI 加密保存进 `config.json` 的 `api.api_keys_encrypted["deepseek"]`（仅当前 Windows 用户可解密）；`api.api_key_encrypted` 是旧单 Key 镜像。旧配置首次读取时会迁移旧 Key。
+- GUI 任务优先级：已保存的 DeepSeek Key > `DEEPSEEK_API_KEY` 环境变量（后端启动 worker 时通过 `NOVEL_TRANSLATOR_API_KEY` 传入，只在进程环境里）。CLI 优先级相反：环境变量 > 已保存 Key。
+- 后端只向前端回传 `has_key` / `key_ok` / `stored_key_states` / `env_key_providers`，不回传密文/明文；日志会对 Key 脱敏。
+- 非 Windows 平台不能使用 DPAPI 保存，请使用环境变量。控制通道访问令牌与 API Key 无关：由 Godot 每次运行生成，经受限运行时文件交接，只做 HMAC 证明，不发送原始令牌。
+
+### 8.3 思考模式
+
+| 值 | 请求字段 | 说明 |
+|---|---|---|
+| `low` | `thinking.enabled` + `reasoning_effort: "low"` | 省略 `temperature` |
+| `high` | `thinking: {"type":"enabled"}` + `reasoning_effort: "high"` | 省略 `temperature` |
+| `max`（默认） | `thinking.enabled` + `reasoning_effort: "max"` | 省略 `temperature` |
+| `off` | `thinking: {"type":"disabled"}` | 非思考；温度才生效 |
+
+旧 `auto` → `off`，`minimal` → `low`，`medium`/`xhigh` → `high`，未知值回退当前默认 `max`。档位进入翻译缓存指纹、报告与 `translation_units.jsonl`。
+
+## 9. CLI 参考
+
+```text
+-i/--input DIR             输入文件夹（只接受文件夹）
+-o/--output DIR            输出目录（默认：输入同级 <名称>_output）
+--config FILE              配置文件
+--parse-only               只解析
+--force-ocr                忽略 OCR 缓存，重新识别所有页
+--continue-on-page-error   OCR 单页失败记录后继续（CLI 默认失败即停）
+--reuse-ocr                复用兼容且齐全的 OCR 缓存，不加载 OCR 引擎
+--translate-only           复用 OCR 后重新生成术语表（若开启）并翻译导出
+--export-only              只从缓存 OCR 与机器译文快照重新导出
+--ndlocr48-python PATH     指定 NDLOCR+48px 独立环境的 python.exe
+--ndlocr48-device auto|cpu|cuda  48px 识别设备
+--ocr-concurrency N        同书 OCR 并发进程数（1–4，默认 1；大于 1 为实验性设置）
+--model deepseek-flash|deepseek-v4-pro
+--reasoning-mode off|low|high|max
+--translation-concurrency N  主翻译并发（1–256，默认 64）
+--strict                   严格 OCR 质量检查
+--glossary FILE            本书术语表
+--series-glossary FILE     系列术语表（本书覆盖未锁定项）
+--extract-glossary         翻译后提取待审候选（默认关闭）
+--auto-glossary / --no-auto-glossary  本次开启/关闭自动术语表
+--apply-glossary-candidates FILE --glossary TARGET [--candidate-ids IDS]
+--prompt FILE              自定义提示词 JSON
+--style-notes FILE         翻译说明/人物资料文本
+--context-paragraphs N     前后各 N 个完整原文段落（默认 100；0=关闭）
+--max-source-chars N       单块最大字符数（默认 9000）
+--max-blocks N             单块最大段落数（默认 200）
+--merge-paragraphs / --no-merge-paragraphs
+--merge-source translation|secondary
+--merge-model MODEL        第二模型（使用 secondary 时必须显式给出）
+--merge-reasoning-mode off|low|high|max  默认 high
+--merge-batch-blocks N     每批最多文本块数（1–200，默认 60；含 1 个锚点）
+--merge-concurrency N      合并并发（1–256，默认 64）
+--test-connection          测试 API 配置（最小请求）
+--list-models              获取可用模型列表
+--check-models             只检查本地 OCR 环境/模型（不下载、不启动 OCR）
+--prepare-models           创建/修复 OCR 环境并校验模型（可联网）
+--json                     与 --test-connection/--list-models 一起输出 JSON
+--debug                    异常时打印堆栈
+--version                  显示版本
+```
+
+退出码：`0` 成功；`1` 一般错误/缺少 API Key/API 连接或模型获取失败；`2` OCR 严格质量检查未通过；`130` 被 Ctrl+C 中断。
+
+阶段重跑：
+
+- `--export-only` 只读 OCR 缓存与机器译文快照，重新导出 Markdown、插图与报告，不调用 OCR/翻译/术语表/分组 API，也不需要 API Key；快照缺失、版本过旧或与当前原文/顺序不一致时明确失败。未生成中文稿时，旧中文稿会改名为 `<stem>_zh.stale.md`。
+- `--reuse-ocr` 不加载 OCR 引擎；缓存缺失或不兼容时明确失败，不静默重跑。
+- `--translate-only` 在复用 OCR 并重建解析文档后、翻译前按配置重新执行自动术语表；可用 `--no-auto-glossary` 或配置关闭。
+- 非翻译导出不会生成中文 Markdown；若已有旧中文稿会改名保留并写入 warning/`run_summary`。
+
+### 9.1 术语表文件格式
+
+旧式纯文本 UTF-8（`原文 → 译名`，支持 `→`、`=>`、`->`、Tab；`#` 注释；`<ruby>...</ruby>` 取 base）仍兼容。推荐版本化 JSON：
+
+```json
+{
+  "schema_version": 1,
+  "entries": [
+    {
+      "source": "サンプル語",
+      "target": "示例词",
+      "aliases": ["サンプル語ちゃん"],
+      "category": "Person",
+      "notes": "示例条目",
+      "locked": true
+    }
+  ]
+}
+```
+
+只注入当前分块命中的 source/alias 条目；`locked` 只影响系列合并与候选批准。系列表先加载，本书表覆盖未锁定项；`locked` 系列条目不可覆盖。`extract_glossary` 默认关闭；候选需显式执行批准命令，不自动改正式术语表。
+
+### 9.2 严格质量检查
+
+- 低置信度页首次识别后直接标 `blocking_review`，不自动重识别；严格模式下在翻译前停止。
+- 相对邻页偏短但置信度/合理性正常的正文页标 `short_page`（通常为章节/卷尾边界），不阻断；存在低置信/低合理性/低置信行时才标 `length_review`。
+- 行级最低置信、低置信行数、装饰行（如 `＊ ＊`、`──`）只写 `ocr_quality.md` 与 manifest 作为弱提示；带引号的静默台词不算装饰行；不自动删除文字或触发重识别，不生成 `ocr_retry.csv` 行。
+- 严格模式会生成 `work/reports/ocr_retry.csv`；人工把对应行 `decision` 改为 `accept` 后重跑即可放行。对应配置为 `ocr.strict_gate`；GUI 不提供该开关。
+
+## 10. Godot UI 与后端协议
+
+- 工作页：拖放/添加文件夹 → TreeTable 队列 → 批量操作与运行选项 → 阶段进度条 + 日志。表格支持整行悬停/选中与行内动作；后端严格串行处理文件夹。
+- 配置页：五张卡片（API、文件名过滤词库、OCR、翻译、段落合并），固定底部保存栏。`scripts/ui/config_layout_column.gd` 约束居中列与滚动条槽；`tests/godot_config_layout_probe.gd` 是离线几何探针（当前预期 5 个数值网格）。修改布局后应重跑 `tests.test_godot_ui`。
+- 关于页：显示后端环境、OCR 版本/校验状态，并提供准备 OCR 环境的入口；环境探测异步加载。
+- 通信：`scripts/autoload/net_client.gd` ↔ `godot_gui/backend/main.py`，JSON 命令与事件。认证使用每次运行生成的 256-bit 令牌：后端发 `auth_challenge`，前端回 nonce 与 HMAC 证明；令牌/nonce/proof 不进入命令行、配置、日志或 URL。后端监听 `127.0.0.1`，`--dev-no-auth` 仅供显式本地调试。
+- 后端配置白名单 `_CONFIG_SCHEMA` 包含 `ocr.concurrency`；`config_set` 只更新前端提交的字段。API Key 有独立命令并只以密文回传状态。
+- 作业：每次 `job_start` 冻结一份不含密文的配置快照；后端为任务启动 `novel_translator.godot_worker`，worker 以 `EVENT_PREFIX` JSON 行输出 log/progress/error/result 事件。日志级别由 pipeline 传出的真实 INFO/WARN/ERROR 决定；DEBUG 与明细日志不发送给 GUI。
+- `BackendLauncher` 负责探测 Python、自动拉起后端、在最后一个前端退出时收尾；`run_gui.bat` 在缺少 Godot 导入缓存时先自动导入资源。`.godot/` 是 Godot 导入缓存，不能删除。
+- 配置带顶层 `schema_version`（当前 5）；损坏 JSON、字段类型错误、未知字段/不支持的版本会先备份为 `config.json.bak.<UTC 时间戳>` 并返回 `ConfigError`/`config_error`，不会静默用默认值覆盖。
+
+## 11. 开发、测试与发布
+
+### 11.1 环境
+
+- 主 Python：Conda 环境 `novel-translator`（Python 3.12）；依赖见 `requirements.txt`、`requirements-dev.txt`、`pyproject.toml`、`uv.lock`。
+- Godot 4.7.2 独立安装；测试可用 `GODOT_CONSOLE_EXE`（优先）或 `GODOT_EXE` 指定，或放在 `tools/godot/`。
+- OCR 环境由 `scripts/install_ndlocr48.py` 管理；不要将 PyTorch/CUDA/OpenCV 安装进主环境。
+- 主程序/测试环境可用官方 Python 3.12 或 Conda 环境；仓库不要求系统级 Python 包。
+
+### 11.2 测试
+
+```powershell
+python -m unittest discover -s tests -p "test_*.py" -v
+python scripts/check_release.py
+uv lock --check
+```
+
+- 测试全部离线：使用 `127.0.0.1` 假 HTTP、假 OCR/翻译/术语表客户端；不访问外部网络、不调用真实 DeepSeek/Search/OCR、不加载真实 GPU/OCR 模型、不读取真实 `config.json`。
+- 覆盖：配置与 DPAPI、图片扫描与清单缓存、OCR 读序/振假名/质量、页级 OCR 并发（真实重叠、乱序完成、失败/取消/启动失败/续跑边界）、文本清理与段落重建、提示词与确定性审计、自动术语表、DeepSeek 请求与重试、翻译分块/合并批次并发与缓存线程安全、日志分层/级别/敏感明细隔离、阶段复用与故障隔离、Godot UI 契约与无头冒烟、WebSocket 后端协议等。
+- 无 OpenCV 的主环境会按设计跳过 1 项 48px 裁切测试。当前测试数量会在每次发版时同步到 CHANGELOG；以实际运行结果为准。
+- 本地只保留测试，不要求 GitHub Actions workflow。
+
+### 11.3 项目结构
+
+```text
+Japanese-novel-translator/
+├─ main.py                    CLI 入口
+├─ run_gui.bat / run_cli.bat  启动脚本
+├─ version                    共享版本号
+├─ pyproject.toml / uv.lock   依赖元数据与锁文件
+├─ LICENSE / COPYRIGHT.md / THIRD_PARTY_NOTICES.md / CHANGELOG.md
+├─ README.md / DEVELOPMENT.md
+├─ godot_gui/                 Godot 4.7 工程、页面、主题、WebSocket 后端
+├─ novel_translator/          OCR → 清理 → 术语表 → 翻译 → 合并 → 导出、配置、审计与报告
+├─ scripts/
+│  ├─ setup_env.ps1           创建/更新 Conda 环境
+│  ├─ install_ndlocr48.py     安装独立 OCR 环境与固定权重/源码
+│  ├─ check_release.py        只读发布检查
+│  └─ translation_benchmark.py 离线回归评测入口
+├─ assets/                    图标、配置示例
+├─ examples/                  合成示例图片、人物资料模板、评测基准示例
+├─ requirements.txt / requirements-dev.txt
+└─ tests/                     单元测试、Godot 与后端协议测试
+```
+
+`tools/godot/` 如存在，用于存放本地 Godot 可执行文件，不随仓库提交。
+
+### 11.4 发布检查
+
+`scripts/check_release.py` 只读检查必需文件（含本文件）、版本号/CHANGELOG 当前版本、许可证与 GPL 声明、公开源码/脚本中的本机路径标记、示例配置无 Key，并可运行 `uv lock --check`；它不校验配置 schema、README 内容或提示词引用。发布前请同时运行 `compileall`、ruff 未使用导入/变量检查、`git diff --check` 与完整离线测试。版本号只改根 `version` 文件，`pyproject.toml` 动态读取。
+
+### 11.5 开发约束
+
+- 不提交 `.cache/`、`experiments/`、真实 `config.json*`、`*_output/`、`.godot/`、模型权重或私有小说数据；仓库的 `.gitignore` 已覆盖这些本地资料。公开文档不要引用本地私有笔记。
+- 不调用真实 DeepSeek/OCR API 作为自动化测试的一部分；真实运行请使用新输出目录，不覆盖既有输出，不把 Key 写入日志/报告/缓存/错误/快照。
+- 修改 OCR 读序、振假名、质量规则、48px 参数或提示词时，应同步检查缓存指纹与签名；参数改动需要 gold 回归。
+- 修改配置字段时同步：`config.py`、`assets/config.example.json`、CLI、Godot 配置页与后端白名单、契约/几何测试、README/DEVELOPMENT/CHANGELOG。
+- 修改日志/事件协议时同步：`Reporter`、CLI、`godot_worker.py`、`godot_gui/backend/main.py`、`work_page.gd` 及相关测试。
+- 许可证边界：参考项目 `manga-translator-ui` 为 GPL-3.0，只借鉴思路，不复制代码；不得重新引入已移除的后端/供应商或校对稿功能，除非有明确的新设计和授权。
+
+## 12. 第三方与许可证
+
+- [NDLOCR-Lite](https://github.com/ndl-lab/ndlocr-lite)：CC BY 4.0；布局模型另见 DINOv3 许可。本项目以独立环境和子进程调用，未复制其代码或权重进仓库。
+- [manga-image-translator](https://github.com/zyddnys/manga-image-translator)：48px OCR 模型与网络定义（代码 GPL-3.0，权重 Modified MIT），在独立缓存中下载固定版本并调用。
+- DeepSeek API：翻译与检索服务，受服务方条款约束。
+- **Godot4GUI / DeepScribe**：作者自己的 Godot 4 桌面应用模板与前端/后端项目，MIT 架构来源；本项目沿用并二次开发。
+- 更完整的许可与历史披露见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)、[`godot_gui/THIRD_PARTY_NOTICES.md`](godot_gui/THIRD_PARTY_NOTICES.md) 与 [`LICENSE`](LICENSE)。

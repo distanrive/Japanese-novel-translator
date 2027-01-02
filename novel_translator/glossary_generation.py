@@ -777,7 +777,7 @@ def generate_glossary(
     client: Any,
     config: Any = None,
     prompt: GenerationPrompt | None = None,
-    on_log: Callable[[str], None] | None = None,
+    on_log: Callable[..., None] | None = None,
     on_progress: Callable[[int, int, str], None] | None = None,
     stop_event: threading.Event | None = None,
 ) -> GeneratedGlossary:
@@ -793,10 +793,10 @@ def generate_glossary(
         if stop_event is not None and stop_event.is_set():
             raise PipelineCancelled("任务已停止")
 
-    def log(message: str) -> None:
+    def log(message: str, level: str = "INFO", detail: bool = False) -> None:
         if on_log is not None:
             try:
-                on_log(message)
+                on_log(message, level, detail)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -822,6 +822,7 @@ def generate_glossary(
 
     # 1) candidate extraction from the locally parsed text only
     check_cancel()
+    log("术语表阶段 1/4：开始提取候选")
     progress(0, 1, "解析后、翻译前：从本地解析正文挑选术语候选")
     candidate_prompt = selected_prompt.candidate_user.replace(
         "{{SOURCE_TEXT}}", source_text
@@ -868,6 +869,7 @@ def generate_glossary(
         raise GlossaryGenerationError(
             "当前 API 客户端不支持 DeepSeek 搜索接口，无法生成维基百科术语表"
         )
+    log("术语表阶段 2/4：开始维基百科检索")
     page_cache: dict[str, dict[str, Any]] = {}
     total_page_chars = 0
     pages_with_content = 0
@@ -906,7 +908,8 @@ def generate_glossary(
             ignored_results += dropped
             if dropped:
                 log(
-                    f"已丢弃 {dropped} 条非日文/中文维基百科结果（候选：{candidate['source']}）"
+                    f"已丢弃 {dropped} 条非日文/中文维基百科结果（候选：{candidate['source']}）",
+                    detail=True,
                 )
             if allowed:
                 allowed_results = allowed
@@ -983,7 +986,7 @@ def generate_glossary(
         progress(
             index,
             len(candidates),
-            f"术语表检索 {index} / {len(candidates)}：{candidate['source']}",
+            f"术语表检索 {index} / {len(candidates)}",
         )
     if not evidence_urls:
         warnings.append("未找到可用的日文维基百科/中文维基百科结果，仅依据解析正文推断术语")
@@ -1011,6 +1014,7 @@ def generate_glossary(
         .replace("{{BOOK_HINT}}", str(book_hint or "（无）"))
     )
     progress(len(candidates), len(candidates), "根据本地解析正文与维基百科资料生成术语表")
+    log("术语表阶段 3/4：开始生成终稿")
     raw_glossary = _call_llm(
         client,
         selected_prompt.glossary_system,
@@ -1049,6 +1053,9 @@ def generate_glossary(
             len(candidates),
             "术语表终审：复核赛事、机构、技艺与道具译名",
         )
+        log(
+            f"术语表阶段 4/4：开始终审（复核 {len(reviewable_sources)} 个高风险条目）"
+        )
         check_cancel()
         review_payload = _build_review_payload(entries, records, text_blocks)
         review_user = selected_prompt.review_user.replace(
@@ -1075,7 +1082,7 @@ def generate_glossary(
             warnings.append(f"术语表终审失败，保留初审术语表：{exc}")
             review["status"] = "failed"
             review["reason"] = str(exc)
-            log(f"术语表终审失败，保留初审术语表：{exc}")
+            log(f"术语表终审失败，保留初审术语表：{exc}", "WARN")
         else:
             warnings.extend(review_warnings)
             review["status"] = "completed"
@@ -1084,9 +1091,10 @@ def generate_glossary(
             if changes:
                 summary = "；".join(
                     f"{change['source']}：{change['before']} → {change['after']}"
-                    for change in changes[:8]
+                    for change in changes
                 )
-                log(f"术语表终审：修改 {len(changes)} 条（{summary}）")
+                log(f"术语表终审：修改 {len(changes)} 条")
+                log(f"术语表终审修改明细：{summary}", detail=True)
             else:
                 log("术语表终审：未修改条目")
     else:

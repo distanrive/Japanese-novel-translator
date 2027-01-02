@@ -89,6 +89,41 @@ class GodotHeadlessSmokeTests(unittest.TestCase):
         self.assertNotIn("Parse Error", output)
         self.assertNotIn("[config-layout] FAIL", output)
 
+    @unittest.skipUnless(GODOT_EXE is not None, "Godot 4.7 executable is not installed")
+    def test_work_page_progress_resets_on_early_failure_and_cancel(self) -> None:
+        """A queued job failure/cancel must not leave the previous 100% bar."""
+
+        assert GODOT_EXE is not None
+        probe = ROOT / "tests" / "godot_work_progress_probe.gd"
+        with tempfile.TemporaryDirectory(prefix="jnt_godot_work_progress_") as appdata:
+            env = os.environ.copy()
+            env["APPDATA"] = appdata
+            result = subprocess.run(
+                [
+                    str(GODOT_EXE),
+                    "--headless",
+                    "--path",
+                    str(GODOT_DIR),
+                    "--script",
+                    str(probe),
+                    "--",
+                    "--no-backend-autostart",
+                ],
+                cwd=str(ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=90,
+            )
+        output = (result.stdout or "") + (result.stderr or "")
+        self.assertEqual(result.returncode, 0, output[-6000:])
+        self.assertIn("[work-progress] PASS", output)
+        self.assertNotIn("SCRIPT ERROR", output)
+        self.assertNotIn("Parse Error", output)
+        self.assertNotIn("[work-progress] FAIL", output)
+
 
 if __name__ == "__main__":
     unittest.main()

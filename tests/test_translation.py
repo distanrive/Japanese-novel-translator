@@ -19,6 +19,7 @@ from novel_translator.translator import (
 from tests.support import (
     FakeTranslationClient,
     fake_translation_for_blocks,
+    log_collector,
     source_blocks_from_prompt,
 )
 
@@ -568,7 +569,7 @@ class TranslationConcurrencyTests(unittest.TestCase):
                         TwoFailures(),
                         config,
                         cache,
-                        on_log=logs.append,
+        on_log=log_collector(logs),
                     ).translate(make_document(BLOCKS))
         self.assertEqual(str(context.exception), "chunk-one failure")
         self.assertTrue(any("chunk-two failure" in line for line in logs))

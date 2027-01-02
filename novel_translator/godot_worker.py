@@ -28,7 +28,11 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from novel_translator.config import load_config  # noqa: E402
 from novel_translator.godot_events import EVENT_PREFIX  # noqa: E402
-from novel_translator.pipeline import run_pipeline  # noqa: E402
+from novel_translator.pipeline import (  # noqa: E402
+    append_fatal_error_log,
+    run_pipeline,
+    sanitize_error_text,
+)
 
 
 def _emit(payload: dict) -> None:
@@ -144,7 +148,17 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001 - report a readable failure to the GUI
         traceback.print_exc(file=sys.stderr)
         message = str(exc).strip() or type(exc).__name__
-        _emit({"kind": "error", "message": message})
+        append_fatal_error_log(
+            args.output, exc, input_dir=args.input
+        )
+        _emit(
+            {
+                "kind": "error",
+                "message": sanitize_error_text(
+                    message, (args.input, args.output)
+                ),
+            }
+        )
         return 1
     _emit(
         {

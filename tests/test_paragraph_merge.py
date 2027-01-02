@@ -30,6 +30,7 @@ from tests.support import (
     FakeOcrEngine,
     FakeTranslationClient,
     default_test_config,
+    log_collector,
     make_book_images,
     page_lines_for_book,
 )
@@ -406,7 +407,7 @@ class ParagraphMergeEngineTests(unittest.TestCase):
             client,
             layout_path=self.layout,
             cache_path=self.cache,
-            on_log=logs.append,
+        on_log=log_collector(logs),
             on_progress=lambda current, total, message: progress.append(
                 (current, total, message)
             ),

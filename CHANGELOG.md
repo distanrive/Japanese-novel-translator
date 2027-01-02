@@ -3,6 +3,85 @@
 All notable changes to Japanese Novel Translator are recorded here. The root
 [`version`](version) file remains the single version source.
 
+## 2.3.0 — 2027-01-02
+
+- **Same-book, page-level OCR concurrency.** Added `ocr.concurrency` (default
+  and recommended **1**, allowed 1–4; values above 1 are experimental and
+  should be used only when a local benchmark is faster). A single
+  pipeline task now starts `min(K, pending pages)` persistent full OCR workers
+  (NDLOCR-Lite detection/layout/reading order + 48px recognition) and hands
+  pages out dynamically. Each worker is owned by one lane thread; the main
+  thread remains the only writer of `work/ocr_raw/`, manifest, logs and
+  progress. K=1 keeps the historical serial stop-on-error section. Worker
+  startup is parallel and closes already-started siblings if any worker fails
+  to initialize. Page-local failures mark the page failed and, with
+  `continue_on_page_error`, restart the lane on the same engine; default mode
+  stops dispatch, drains in-flight successes and raises the lowest failed page
+  (fatal errors win). Worker crash/timeout/closed-process errors
+  (`NDLOCR48WorkerError`) abort the OCR pass even in continue mode and leave
+  the current page pending. Cancellation closes every worker; completed pages
+  keep their cache. Device differences are reported, and an all-CPU parallel
+  run logs a contention warning. No OCR model, reading order, 48px parameter,
+  cache format or OCR signature changed; `CONFIG_SCHEMA_VERSION` remains 5.
+  `run_summary.json` records OCR concurrency, workers used and actual devices.
+  Exposed in the sample config, CLI (`--ocr-concurrency`), Godot config page
+  (1–4, default 1), backend whitelist and offline tests.
+  A real same-book comparison (199 OCR pages, both workers reporting `cuda`)
+  measured K=2 at 11m36s versus K=1 at 7m54s (7m45s on a later K=1 regression
+  run, back to the pre-concurrency serial level), about 47% slower, with 199/199
+  per-page `ocr_raw` outputs identical. The full-worker pool therefore suffers
+  GPU contention on that machine; the default stays 1, K>1 is documented as
+  experimental, and a WARN is logged when K>1 uses CUDA.
+- **Logging and GUI log display.** `Reporter` now writes a concise
+  `work/logs/run.log` (real `INFO`/`WARN`/`ERROR` levels, run header, stage
+  start/end durations, aggregate progress, real warnings/errors, final results
+  and relative report locations) and a complete local `work/logs/run_detail.log`
+  containing routine diagnostics too (per-page OCR, per-batch merge start/end,
+  per-chunk translation completion, glossary revision names, full paths, and
+  unexpected DEBUG lines). Both logs rotate independently under the same
+  retention setting. GUI/CLI callbacks receive `(message, level)` and never
+  receive detail/DEBUG messages; the work page colours real warning/error
+  lines and adds three stage progress bars (OCR / translation / paragraph
+  merge) driven by a new `phase_percent` field; prepare/cleanup/glossary/export
+  do not get bars.  The queue column's overall percent and its 94% mapping
+  during merge remain unchanged, and merge progress is reported as its own
+  `merge` phase so it drives the merge bar without resetting the translation
+  bar.
+  Default logs no longer include works-specific term candidate/revision
+  names or full user paths, no longer repeat clock times in stage lines, no
+  longer print the misleading pre-OCR "body pages 0" summary or historical
+  version notes, and per-chunk progress is phrased as "chunk N complete
+  (cumulative M/T)". The backend no longer broadcasts DEBUG logs to the GUI.
+  Glossary generation now logs the start of its four sub-stages (candidate
+  extraction, Wikipedia search, final generation, final review) so the user
+  can tell which part of the long glossary stage is running.
+  Obsolete "old version / PaddleOCR removed" notes were removed from the
+  About and Config pages, and the About page plus `project.godot` description
+  now say DeepSeek instead of multi-API.
+  Other GUI redesign items from the 2026-12-30 review were intentionally not
+  implemented.
+- **Documentation.** `README.md` was rewritten as a user-facing guide (what it
+  does, quick start, common settings, output/log layout, limitations,
+  troubleshooting, copyright/licence). Implementation details, the complete
+  config reference, full CLI reference, prompt/audit design, OCR worker-pool
+  internals, Godot protocol, testing and release checks moved to the new
+  public `DEVELOPMENT.md`. Added `DEVELOPMENT.md` to release-check required
+  files; sample config and UI contract tests updated. Known limitation
+  `quality_signature` not covering ruby settings is documented in
+  `DEVELOPMENT.md`.
+- **Verification.** Offline suite **372 tests OK** (1 skipped: OpenCV crop test
+  in the minimal environment); Godot 4.7.2 headless smoke and config-layout
+  probe passed; `scripts/check_release.py`, `uv lock --check`, `compileall`,
+  ruff F401/F811/F821/F841 and `git diff --check` passed. No real
+  DeepSeek/Search/OCR calls were made; real `config.json`, API key, model
+  cache and book outputs were not modified. An independent read-only audit was
+  commissioned for the implementation. Final verdict: **PASS WITH MINOR
+  ISSUES**; the term-name leakage (HIGH) and all MEDIUM/LOW findings were
+  addressed before hand-off (term-bearing consistency details now go only to
+  `run_detail.log`, default/GUI get an aggregate WARN; OCR error text is
+  path-sanitized in the default log; GUI progress resets on early
+  failure/cancel; KeyboardInterrupt precedence and missing tests fixed).
+
 ## 2.2.0 — 2026-12-29
 
 - **In-book translation concurrency.** The main translation now runs a bounded

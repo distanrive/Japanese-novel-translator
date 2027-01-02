@@ -16,11 +16,22 @@ const RUN_MODE_NORMAL := "normal"
 const RUN_MODE_PARSE := "parse"
 const RUN_MODE_TRANSLATE := "translate"
 const RUN_MODE_EXPORT := "export"
+const STAGE_ORDER := ["ocr", "translate", "merge"]
+const STAGE_TEXT := {
+	"ocr": "OCR",
+	"translate": "翻译",
+	"merge": "合并",
+}
 
 var _table: TreeTable
 var _log: LogView
 var _drop: FolderDropZone
 var _summary: Label
+## 阶段名 -> ProgressBar；列表“进度”列仍是任务总百分比。
+var _stage_bars: Dictionary = {}
+## 本次任务实际进入过的长阶段；成功时只把进入过的阶段标满。
+var _stage_seen: Dictionary = {}
+var _progress_path := ""
 
 var _btn_start_all: Button
 var _btn_stop_all: Button
@@ -143,6 +154,37 @@ func _build_ui() -> void:
 	btn_clear_log.theme_type_variation = "GhostButton"
 	btn_clear_log.pressed.connect(_clear_log)
 	log_head.add_child(btn_clear_log)
+
+	# 各阶段独立进度条：日志只保留阶段/警告，逐页明细留在本地
+	# run_detail.log；列表“进度”列仍显示任务总百分比。
+	var stage_row := HBoxContainer.new()
+	stage_row.add_theme_constant_override("separation", ThemePalette.SEP_BOX)
+	root.add_child(stage_row)
+	var stage_title := Label.new()
+	stage_title.text = "阶段进度"
+	stage_title.theme_type_variation = "Caption"
+	stage_row.add_child(stage_title)
+	_stage_bars.clear()
+	for phase in STAGE_ORDER:
+		var cell := HBoxContainer.new()
+		cell.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		cell.add_theme_constant_override("separation", 4)
+		var stage_label := Label.new()
+		stage_label.text = str(STAGE_TEXT.get(phase, phase))
+		stage_label.theme_type_variation = "Caption"
+		stage_label.custom_minimum_size.x = 42.0
+		cell.add_child(stage_label)
+		var bar := ProgressBar.new()
+		bar.custom_minimum_size = Vector2(36, 10)
+		bar.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		bar.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		bar.max_value = 100.0
+		bar.value = 0.0
+		bar.show_percentage = false
+		bar.tooltip_text = "%s：未开始" % stage_label.text
+		cell.add_child(bar)
+		stage_row.add_child(cell)
+		_stage_bars[phase] = bar
 
 	_log = LogView.new()
 	_log.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -283,6 +325,58 @@ func _set_progress(path: String, percent: float, message: String = "") -> void:
 	_refresh_summary()
 
 
+func _set_stage_bar(phase: String, value: float, tooltip: String) -> void:
+	var bar: ProgressBar = _stage_bars.get(phase)
+	if bar == null:
+		return
+	bar.value = clampf(value, 0.0, 100.0)
+	bar.tooltip_text = tooltip
+
+
+func _reset_stage_progress() -> void:
+	_progress_path = ""
+	_stage_seen.clear()
+	for phase in STAGE_ORDER:
+		_set_stage_bar(
+				str(phase), 0.0,
+				"%s：未开始" % str(STAGE_TEXT.get(phase, phase)))
+
+
+func _complete_seen_stages() -> void:
+	for phase in STAGE_ORDER:
+		var name := str(phase)
+		var label := str(STAGE_TEXT.get(name, name))
+		if bool(_stage_seen.get(name, false)):
+			_set_stage_bar(name, 100.0, "%s：已完成" % label)
+		else:
+			_set_stage_bar(name, 0.0, "%s：未运行" % label)
+	_stage_seen.clear()
+
+
+func _show_stage_progress(
+		path: String, phase: String, phase_percent: float, message: String) -> void:
+	var current := STAGE_ORDER.find(phase)
+	if current < 0:
+		return
+	if _progress_path != path:
+		_stage_seen.clear()
+	_progress_path = path
+	for index in range(STAGE_ORDER.size()):
+		var name := str(STAGE_ORDER[index])
+		var label := str(STAGE_TEXT.get(name, name))
+		if index < current:
+			_stage_seen[name] = true
+			_set_stage_bar(name, 100.0, "%s：已完成" % label)
+		elif index == current:
+			_stage_seen[name] = true
+			var value := clampf(phase_percent, 0.0, 100.0)
+			var tip := message if not message.is_empty() else "%s：%d%%" % [
+					label, int(round(value))]
+			_set_stage_bar(name, value, tip)
+		else:
+			_set_stage_bar(name, 0.0, "%s：未开始" % label)
+
+
 func _set_row_actions(path: String) -> void:
 	var info: Dictionary = _files.get(path, {})
 	if info.is_empty():
@@ -419,6 +513,8 @@ func _remove_file(path: String) -> void:
 	var item: TreeTableItem = info["item"]
 	item.remove()
 	_files.erase(path)
+	if _progress_path == path:
+		_reset_stage_progress()
 	_refresh_buttons()
 	_refresh_summary()
 
@@ -460,6 +556,7 @@ func _on_clear_all() -> void:
 		var item: TreeTableItem = info["item"]
 		item.remove()
 	_files.clear()
+	_reset_stage_progress()
 	_clear_log()
 	_refresh_buttons()
 	_refresh_summary()
@@ -479,7 +576,9 @@ func _on_backend_message(payload: Variant) -> void:
 			_on_job_progress(
 					str(msg.get("path", "")),
 					float(msg.get("percent", 0.0)),
-					str(msg.get("message", "")))
+					str(msg.get("message", "")),
+					str(msg.get("phase", "")),
+					float(msg.get("phase_percent", 0.0)))
 		JntProto.MSG_LOG:
 			_append_log(
 					str(msg.get("path", "")),
@@ -507,14 +606,20 @@ func _on_job_status(path: String, status: String) -> void:
 			_refresh_buttons()
 	if status == JntProto.STATUS_QUEUED:
 		_set_progress(path, 0.0, "正在排队")
+		if _progress_path.is_empty():
+			_reset_stage_progress()
 	_set_status(path, status)
 
 
-func _on_job_progress(path: String, percent: float, message: String) -> void:
+func _on_job_progress(
+		path: String, percent: float, message: String,
+		phase: String = "", phase_percent: float = 0.0) -> void:
 	var info: Dictionary = _files.get(path, {})
 	if info.is_empty():
 		return
 	_set_progress(path, percent, message)
+	if not phase.is_empty():
+		_show_stage_progress(path, phase, phase_percent, message)
 
 
 func _on_job_finished(path: String, ok: bool, cancelled: bool, output_dir: String) -> void:
@@ -526,14 +631,21 @@ func _on_job_finished(path: String, ok: bool, cancelled: bool, output_dir: Strin
 		info["output_dir"] = output_dir
 	if cancelled:
 		_set_status(path, JntProto.STATUS_CANCELLED)
+		if _progress_path.is_empty() or _progress_path == path:
+			_reset_stage_progress()
 	elif ok:
 		_set_progress(path, 100.0, "处理完成")
 		_set_status(path, JntProto.STATUS_DONE)
+		if _progress_path.is_empty() or _progress_path == path:
+			_complete_seen_stages()
+			_progress_path = ""
 		if not output_dir.is_empty():
 			var item: TreeTableItem = info["item"]
 			item.set_cell_tooltip(COL_PROGRESS, "输出文件夹：%s" % output_dir)
 	else:
 		_set_status(path, JntProto.STATUS_ERROR)
+		if _progress_path.is_empty() or _progress_path == path:
+			_reset_stage_progress()
 	_set_row_actions(path)
 	_refresh_buttons()
 	_refresh_summary()
@@ -556,6 +668,7 @@ func _on_backend_disconnected() -> void:
 				"与后端的连接断开；%d 个进行中的任务已标记为「连接中断」，重连后可重试" % reset)
 	else:
 		_append_log("system", "WARNING", "与后端的连接断开；正在等待自动重连")
+	_reset_stage_progress()
 
 
 # ================================================================ 日志

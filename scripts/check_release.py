@@ -22,6 +22,7 @@ if str(ROOT) not in sys.path:
 
 REQUIRED_FILES = (
     "README.md",
+    "DEVELOPMENT.md",
     "LICENSE",
     "COPYRIGHT.md",
     "THIRD_PARTY_NOTICES.md",

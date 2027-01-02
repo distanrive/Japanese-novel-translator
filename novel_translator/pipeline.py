@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
+import queue
+import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from . import __version__
 from .api_client import ApiClient
 from .api_providers import get_provider, provider_requires_api_key
 from .config import (
@@ -93,8 +97,18 @@ from .translator import (
 from .utils import atomic_write_json, atomic_write_text, read_json, safe_stem, utc_now
 
 ProgressCallback = Callable[[str, int, int, str], None]
-LogCallback = Callable[[str], None]
+LogCallback = Callable[[str, str], None]
 OcrEngineFactory = Callable[[Any], Any]
+_ACTIVE_LOG_DIRS: set[Path] = set()
+_ACTIVE_LOG_LOCK = threading.Lock()
+
+
+def _mark_active_log_dir(logs_dir: Path) -> None:
+    with _ACTIVE_LOG_LOCK:
+        try:
+            _ACTIVE_LOG_DIRS.add(logs_dir.resolve())
+        except OSError:
+            _ACTIVE_LOG_DIRS.add(logs_dir)
 
 
 @dataclass
@@ -136,11 +150,21 @@ class Reporter:
     ) -> None:
         self.log_path = Path(log_path)
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        _mark_active_log_dir(self.log_path.parent)
+        # ``run.log`` is the concise user-facing log.  ``run_detail.log`` keeps
+        # every message (including per-page/per-batch routine diagnostics) for
+        # local troubleshooting.  The detailed file also receives the normal
+        # lines so it is a complete record of the run.
+        self.detail_log_path = self.log_path.with_name("run_detail.log")
         self.archived_log = archive_run_log(self.log_path, keep)
-        try:
-            self.log_path.write_text("", encoding="utf-8")
-        except OSError:
-            pass
+        self.archived_detail_log = archive_run_log(
+            self.detail_log_path, keep, prefix="run_detail"
+        )
+        for path in (self.log_path, self.detail_log_path):
+            try:
+                path.write_text("", encoding="utf-8")
+            except OSError:
+                pass
         self._log_callback = log_callback
         self._progress_callback = progress_callback
         # Translation chunks and merge batches can call the shared client's
@@ -148,16 +172,71 @@ class Reporter:
         # so one-line GUI events cannot interleave.
         self._lock = threading.RLock()
 
-    def log(self, message: str) -> None:
+    @staticmethod
+    def _normalize_level(level: str) -> str:
+        normalized = str(level or "INFO").strip().upper()
+        if normalized in {"WARN", "WARNING"}:
+            return "WARN"
+        if normalized in {"ERROR", "CRITICAL"}:
+            return "ERROR"
+        if normalized == "DEBUG":
+            return "DEBUG"
+        return "INFO"
+
+    def log(self, message: str, level: str = "INFO", detail: bool = False) -> None:
+        """Write one log line.
+
+        ``detail=True`` and DEBUG lines go only to ``run_detail.log``; normal
+        WARN/ERROR lines go to both files and to the GUI/CLI callback.  The
+        callback receives ``(message, level)`` so the GUI can colour real
+        warnings/errors instead of guessing from text prefixes.
+        """
+
+        normalized = self._normalize_level(level)
         with self._lock:
             stamp = datetime.now().strftime("%H:%M:%S")
-            try:
-                with self.log_path.open("a", encoding="utf-8") as handle:
-                    handle.write(f"[{stamp}] {message}\n")
-            except OSError:
-                pass
+            line = f"[{stamp}] {normalized} {message}\n"
+            self._append_line(self.detail_log_path, line)
+            if detail or normalized == "DEBUG":
+                return
+            self._append_line(self.log_path, line)
             if self._log_callback:
-                self._log_callback(message)
+                self._log_callback(message, normalized)
+
+    @staticmethod
+    def _append_line(path: Path, line: str) -> None:
+        try:
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(line)
+        except OSError:
+            pass
+
+    def detail(self, message: str, level: str = "INFO") -> None:
+        self.log(message, level, detail=True)
+
+    def warn(self, message: str) -> None:
+        self.log(message, "WARN")
+
+    def error(self, message: str) -> None:
+        self.log(message, "ERROR")
+
+    def display_path(self, path: str | Path, *, base: str | Path | None = None) -> str:
+        """Return a path suitable for the concise log (relative when possible)."""
+
+        candidate = Path(path)
+        roots = [Path(base)] if base is not None else []
+        roots.append(self.log_path.parent.parent.parent)
+        resolved = None
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            resolved = candidate
+        for root in roots:
+            try:
+                return resolved.relative_to(Path(root).resolve()).as_posix()
+            except (OSError, ValueError):
+                continue
+        return candidate.name
 
     def progress(self, phase: str, current: int, total: int, message: str) -> None:
         with self._lock:
@@ -195,27 +274,27 @@ class StageTimer:
     def start(self) -> "StageTimer":
         self._started_at = datetime.now()
         self._started_monotonic = time.monotonic()
-        self.reporter.log(
-            f"阶段开始：{self.name}（{self._started_at.strftime('%H:%M:%S')}）"
-        )
+        # The file/UI timestamp is added by Reporter; do not repeat the clock
+        # time inside the message.
+        self.reporter.log(f"阶段开始：{self.name}")
         return self
 
     def finish(self) -> float:
-        ended_at = datetime.now()
         elapsed = time.monotonic() - self._started_monotonic
         self.reporter.log(
-            f"阶段结束：{self.name}（{ended_at.strftime('%H:%M:%S')}，"
-            f"用时 {format_elapsed_duration(elapsed)}）"
+            f"阶段结束：{self.name}，用时 {format_elapsed_duration(elapsed)}"
         )
         return elapsed
 
 
-def archive_run_log(log_path: Path, keep: int) -> Path | None:
+def archive_run_log(log_path: Path, keep: int, *, prefix: str = "run") -> Path | None:
     """Rotate the previous run log and keep at most ``keep - 1`` archives."""
 
     log_path = Path(log_path)
     logs_dir = log_path.parent
-    archives = sorted(logs_dir.glob("run_*.log"))
+    # Timestamped archives look like ``run_20270102T...Z.log``.  Matching the
+    # leading digit keeps the normal and detailed archive families separate.
+    archives = sorted(logs_dir.glob(f"{prefix}_[0-9]*.log"))
     archived: Path | None = None
     keep = max(0, int(keep))
     try:
@@ -224,10 +303,10 @@ def archive_run_log(log_path: Path, keep: int) -> Path | None:
         has_content = False
     if keep >= 2 and has_content:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        candidate = logs_dir / f"run_{stamp}.log"
+        candidate = logs_dir / f"{prefix}_{stamp}.log"
         serial = 1
         while candidate.exists():
-            candidate = logs_dir / f"run_{stamp}-{serial}.log"
+            candidate = logs_dir / f"{prefix}_{stamp}-{serial}.log"
             serial += 1
         try:
             log_path.replace(candidate)
@@ -235,7 +314,7 @@ def archive_run_log(log_path: Path, keep: int) -> Path | None:
             archives.append(candidate)
         except OSError:
             archived = None
-    archives = sorted(logs_dir.glob("run_*.log"))
+    archives = sorted(logs_dir.glob(f"{prefix}_[0-9]*.log"))
     allowed = max(0, keep - 1) if keep >= 2 else 0
     for old in archives[:-allowed] if allowed else archives:
         try:
@@ -243,6 +322,115 @@ def archive_run_log(log_path: Path, keep: int) -> Path | None:
         except OSError:
             pass
     return archived
+
+
+def _close_ocr_engine(engine: Any) -> None:
+    close = getattr(engine, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:  # noqa: BLE001 - cleanup must not mask the real error
+            pass
+
+
+_ABSOLUTE_PATH_RE = re.compile(r"(?:[A-Za-z]:[\\/]|\\\\)[^\s'\"<>|]+")
+
+
+def _sanitize_error_text(
+    error: BaseException | str, roots: tuple[str | Path, ...] = ()
+) -> str:
+    """Remove local absolute paths from a message intended for the concise log.
+
+    The full exception (and manifest/failed_pages.csv) still records the exact
+    reason for local diagnosis; only the default log/GUI copy is sanitized.
+    """
+
+    text = str(error)
+    for root in roots:
+        raw = str(root)
+        if not raw:
+            continue
+        for variant in (raw, raw.replace("\\", "/"), raw.replace("/", "\\")):
+            if variant:
+                text = text.replace(variant, "<本地路径>")
+    return _ABSOLUTE_PATH_RE.sub("<本地路径>", text)
+
+
+sanitize_error_text = _sanitize_error_text
+
+
+def append_fatal_error_log(
+    output_dir: str | Path,
+    error: BaseException,
+    *,
+    input_dir: str | Path | None = None,
+) -> None:
+    """Record an uncaught pipeline error in the worker's existing log files."""
+
+    logs_dir = Path(output_dir) / "work" / "logs"
+    if not logs_dir.is_dir():
+        return
+    try:
+        resolved_logs_dir = logs_dir.resolve()
+    except OSError:
+        resolved_logs_dir = logs_dir
+    with _ACTIVE_LOG_LOCK:
+        if resolved_logs_dir not in _ACTIVE_LOG_DIRS:
+            # Never append a failure to logs left behind by an unrelated run
+            # (for example an input/API-key error before Reporter starts).
+            return
+    roots: tuple[str | Path, ...] = (output_dir,)
+    if input_dir is not None:
+        roots = (input_dir, output_dir)
+    stamp = datetime.now().strftime("%H:%M:%S")
+    safe = _sanitize_error_text(error, roots)
+    normal = f"[{stamp}] ERROR 运行失败：{type(error).__name__}: {safe}\n"
+    detail = f"[{stamp}] ERROR 运行失败：{type(error).__name__}: {error}\n"
+    for name, line in (("run.log", normal), ("run_detail.log", detail)):
+        try:
+            with (logs_dir / name).open("a", encoding="utf-8") as handle:
+                handle.write(line)
+        except OSError:
+            pass
+
+
+def _start_ocr_engines(factory: Callable[[], Any], count: int) -> list[Any]:
+    """Create ``count`` independent engines, then return them or close all.
+
+    Worker model loading is the slow part of OCR startup.  Starting the
+    persistent workers in parallel shortens that wall time; each engine is
+    still a separate process and is only ever called by one lane thread.
+    If any worker fails to start, every successfully started sibling is closed
+    and the first initialization error is raised.  A cancellation during
+    startup is propagated as ``PipelineCancelled``.
+    """
+
+    engines: list[Any] = []
+    errors: list[BaseException] = []
+    workers = max(1, int(count))
+    with ThreadPoolExecutor(
+        max_workers=workers, thread_name_prefix="jnt-ocr-init"
+    ) as executor:
+        futures = [executor.submit(factory) for _ in range(workers)]
+        for future in futures:
+            try:
+                engines.append(future.result())
+            except BaseException as exc:  # noqa: BLE001 - re-raised below
+                errors.append(exc)
+    if errors:
+        for engine in engines:
+            _close_ocr_engine(engine)
+        for exc in errors:
+            if isinstance(exc, PipelineCancelled):
+                raise exc
+        for exc in errors:
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise exc
+        first = errors[0]
+        if isinstance(first, OcrEngineError):
+            raise first
+        raise OcrEngineError(str(first)) from first
+    return engines
 
 
 def _check_cancelled(stop_event: threading.Event | None) -> None:
@@ -412,11 +600,20 @@ def run_pipeline(
         keep=config.runtime.log_keep,
     )
     reporter.progress("prepare", 0, 1, "扫描图片并准备页面清单")
-    reporter.log(f"输入文件夹：{input_dir}")
-    reporter.log(f"输出文件夹：{output_dir}")
+    reporter.log(
+        f"运行开始：{run_started_at.strftime('%Y-%m-%d %H:%M:%S')}"
+        f"（版本 {__version__}）"
+    )
+    # The concise log keeps only folder names; full paths are in run_detail.log.
+    reporter.log(f"输入：{input_dir.name}")
+    reporter.log(f"输出：{output_dir.name}")
+    reporter.detail(f"输入文件夹：{input_dir}")
+    reporter.detail(f"输出文件夹：{output_dir}")
     reporter.log(f"发现图片 {len(images)} 张")
     if reporter.archived_log is not None:
-        reporter.log(f"上次运行日志已归档：{reporter.archived_log}")
+        reporter.log(f"上次运行日志已归档：{reporter.archived_log.name}")
+    if reporter.archived_detail_log is not None:
+        reporter.detail(f"上次明细日志已归档：{reporter.archived_detail_log}")
     if parse_only:
         reporter.log("当前为仅解析模式：只生成 OCR 文本和日文 Markdown，不调用翻译")
 
@@ -432,8 +629,9 @@ def run_pipeline(
                 raise FileNotFoundError(f"系列术语表文件不存在：{series_path}")
             series_entries = load_glossary(series_path)
             reporter.log(
-                f"系列术语表：{series_path}（{len(series_entries)} 条）"
+                f"系列术语表：{series_path.name}（{len(series_entries)} 条）"
             )
+            reporter.detail(f"系列术语表路径：{series_path}")
         book_entries: list[GlossaryEntry] = []
         if config.translation.glossary_path:
             glossary_path = _resolve_glossary_path(
@@ -443,10 +641,11 @@ def run_pipeline(
                 raise FileNotFoundError(f"术语表文件不存在：{glossary_path}")
             book_entries = load_glossary(glossary_path)
             reporter.log(
-                f"术语表：{glossary_path}（{len(book_entries)} 条）"
+                f"术语表：{glossary_path.name}（{len(book_entries)} 条）"
                 if book_entries
-                else f"术语表为空：{glossary_path}"
+                else f"术语表为空：{glossary_path.name}"
             )
+            reporter.detail(f"术语表路径：{glossary_path}")
         manual_glossary_entries = merge_glossaries(series_entries, book_entries)
         glossary_entries = list(manual_glossary_entries)
 
@@ -500,53 +699,22 @@ def run_pipeline(
         if page.get("failure_stage") == "preflight"
     ]
     if preflight_failed:
-        reporter.log(
+        reporter.warn(
             "图片预检失败页："
             + "、".join(str(index) for index in preflight_failed)
-            + "（继续模式：输出中不包含这些页，详见失败页报告）"
+            + "（继续模式：输出中不包含这些页，详见 work/reports/failed_pages.csv）"
         )
+    image_page_count = sum(page.get("kind") in IMAGE_KINDS for page in pages)
+    skipped_page_count = sum(
+        page.get("ocr_status") == "skipped" and page.get("kind") not in IMAGE_KINDS
+        for page in pages
+    )
+    pending_page_count = sum(page.get("ocr_status") == "pending" for page in pages)
     reporter.log(
         f"页面清单：共 {len(pages)} 页，"
-        f"正文页 {sum(page.get('kind') == 'body' for page in pages)}，"
-        f"封面/插图页 {sum(page.get('kind') in IMAGE_KINDS for page in pages)}，"
-        f"跳过页 {sum(page.get('ocr_status') == 'skipped' and page.get('kind') not in IMAGE_KINDS for page in pages)}"
+        f"文件名指定封面/插图页 {image_page_count}，"
+        f"跳过页 {skipped_page_count}，待 OCR 分类 {pending_page_count}"
     )
-
-    engine_holder: dict[str, Any] = {}
-
-    def get_engine() -> Any:
-        if "engine" not in engine_holder:
-            factory = ocr_engine_factory
-            if factory is None:
-                ndlocr48_python = resolve_ndlocr48_python(
-                    config.ocr.ndlocr48_python
-                )
-                if ndlocr48_python is None:
-                    raise OcrEngineError(
-                        "未找到 NDLOCR-Lite 检测 + 48px 识别的本地运行环境。"
-                        "请先运行 `python scripts/install_ndlocr48.py` 安装"
-                        "（仅首次需要联网，包含 NDLOCR 检测模型、48px 权重与 "
-                        "PyTorch 独立环境）。"
-                    )
-                reporter.log(
-                    f"正在初始化 NDLOCR 检测 + 48px 识别：{ndlocr48_python}"
-                )
-                ndlocr48_timeout = max(
-                    600,
-                    int(config.api.timeout_seconds),
-                )
-                factory = lambda _cfg: NDLOCR48OcrEngine(
-                    python_executable=ndlocr48_python,
-                    device=config.ocr.ndlocr48_device,
-                    timeout_seconds=ndlocr48_timeout,
-                    stop_event=stop_event,
-                    on_log=reporter.log,
-                )
-            try:
-                engine_holder["engine"] = factory(config.ocr)
-            except Exception as exc:  # noqa: BLE001
-                raise OcrEngineError(str(exc)) from exc
-        return engine_holder["engine"]
 
     # ------------------------------------------------------------- OCR pass
     _check_cancelled(stop_event)
@@ -560,55 +728,363 @@ def run_pipeline(
         if reuse_ocr
         else [page for page in manifest["pages"] if page.get("ocr_status") == "pending"]
     )
+    ocr_workers_used = 0
+    ocr_devices: list[str] = []
     if not pending:
         reporter.log("所有页面的 OCR 结果均已缓存")
-    for page in pending:
+    else:
         _check_cancelled(stop_event)
-        index = int(page["index"])
+        # One task, K persistent full OCR workers.  The calling thread is the
+        # only writer of manifest/raw/logs; each engine is used by exactly one
+        # lane thread and pages are handed out dynamically from one queue.
+        # K=1 keeps the historical serial path (still one worker process).
+        worker_count = max(1, min(int(config.ocr.concurrency), len(pending)))
+        engine_factory = ocr_engine_factory
+        if engine_factory is None:
+            ndlocr48_python = resolve_ndlocr48_python(config.ocr.ndlocr48_python)
+            if ndlocr48_python is None:
+                raise OcrEngineError(
+                    "未找到 NDLOCR-Lite 检测 + 48px 识别的本地运行环境。"
+                    "请先运行 `python scripts/install_ndlocr48.py` 安装"
+                    "（仅首次需要联网，包含 NDLOCR 检测模型、48px 权重与 "
+                    "PyTorch 独立环境）。"
+                )
+            reporter.log(
+                f"启动 {worker_count} 个本地 OCR 进程"
+                f"（设备 {config.ocr.ndlocr48_device}）"
+            )
+            reporter.detail(f"OCR 运行环境：{ndlocr48_python}")
+            ndlocr48_timeout = max(600, int(config.api.timeout_seconds))
+            engine_factory = lambda _cfg: NDLOCR48OcrEngine(
+                python_executable=ndlocr48_python,
+                device=config.ocr.ndlocr48_device,
+                timeout_seconds=ndlocr48_timeout,
+                stop_event=stop_event,
+                on_log=reporter.log,
+            )
+        else:
+            reporter.log(f"启动 {worker_count} 个本地 OCR 进程")
+
+        def create_engine() -> Any:
+            try:
+                return engine_factory(config.ocr)
+            except PipelineCancelled:
+                raise
+            except OcrEngineError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                raise OcrEngineError(str(exc)) from exc
+
+        engines = _start_ocr_engines(create_engine, worker_count)
+        pending_indices = [int(page["index"]) for page in pending]
+        page_by_index = {int(page["index"]): page for page in pending}
+        next_position = 0
+        position_lock = threading.Lock()
+        abort_dispatch = threading.Event()
+        results: queue.Queue[tuple[str, Any, Any, int]] = queue.Queue()
+        threads: list[threading.Thread] = []
+        error_records: list[tuple[int | None, BaseException]] = []
+        cancelled: PipelineCancelled | None = None
+
+        def take_next_page() -> int | None:
+            nonlocal next_position
+            if stop_event is not None and stop_event.is_set():
+                return None
+            if abort_dispatch.is_set():
+                return None
+            with position_lock:
+                if next_position >= len(pending_indices):
+                    return None
+                value = pending_indices[next_position]
+                next_position += 1
+                return value
+
+        def start_lane(worker_index: int) -> None:
+            engine = engines[worker_index]
+
+            def lane() -> None:
+                try:
+                    while True:
+                        if stop_event is not None and stop_event.is_set():
+                            return
+                        if abort_dispatch.is_set():
+                            return
+                        page_index = take_next_page()
+                        if page_index is None:
+                            return
+                        try:
+                            raw_lines = engine.recognize(
+                                input_dir / page_by_index[page_index]["filename"]
+                            )
+                        except PipelineCancelled:
+                            return
+                        except BaseException as exc:  # noqa: BLE001
+                            # Stop this lane after any page error.  The main
+                            # thread decides: continue mode starts a fresh lane
+                            # on the same engine, default mode aborts dispatch.
+                            # K=1 therefore keeps strict serial stop-on-error
+                            # semantics without racing ahead to the next page.
+                            results.put(("error", page_index, exc, worker_index))
+                            return
+                        results.put(("ok", page_index, raw_lines, worker_index))
+                finally:
+                    results.put(("lane_done", None, None, worker_index))
+
+            thread = threading.Thread(
+                target=lane,
+                name=f"jnt-ocr-lane-{worker_index + 1}",
+                daemon=True,
+            )
+            threads.append(thread)
+            thread.start()
+
+        def record_error(page_index: int | None, exc: BaseException) -> None:
+            error_records.append((page_index, exc))
+
         try:
-            raw_lines = get_engine().recognize(input_dir / page["filename"])
-            evaluation = evaluate_lines(raw_lines, page, config.ocr)
-            atomic_write_json(_raw_path(raw_dir, index), compact_lines(raw_lines))
-            page.update(_page_metrics_from_evaluation(evaluation))
-            page.update(
+            devices = sorted(
                 {
-                    "ocr_status": "done",
-                    "ocr_error": "",
-                    "ocr_retry_status": "",
-                    "retry_reasons": [],
-                    "retry_blocking_reasons": [],
-                    "retry_variant": "",
-                    "review_accepted": False,
-                    "export_status": "pending",
-                    "failure_stage": "",
-                    "failure_reason": "",
+                    str(getattr(engine, "actual_device", "") or "")
+                    for engine in engines
+                    if str(getattr(engine, "actual_device", "") or "")
                 }
             )
-            save_manifest(manifest_path, manifest)
-        except PipelineCancelled:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            mark_page_failed(page, "ocr", str(exc))
-            save_manifest(manifest_path, manifest)
-            if continue_on_page_error:
-                reporter.log(
-                    f"第 {index} 页 OCR 失败，已记录到失败页报告并继续：{exc}"
+            if len(devices) > 1:
+                reporter.warn(
+                    "OCR 进程设备不一致：" + "、".join(devices)
+                    + "；页面耗时可能不均匀"
                 )
-                continue
-            raise OcrEngineError(f"第 {index} 页 OCR 失败：{exc}") from exc
-        ocr_done = sum(page.get("ocr_status") == "done" for page in manifest["pages"])
+            if worker_count > 1 and devices == ["cpu"]:
+                reporter.warn(
+                    "OCR 并发运行在 CPU 模式，可能因 CPU 争用而收益有限"
+                )
+            if worker_count > 1 and "cuda" in devices:
+                reporter.warn(
+                    "OCR 并发大于 1 为实验性设置：多个 worker 共用同一 GPU 时"
+                    "可能因争用而变慢；仅在本机实测更快时保留"
+                )
+            if devices:
+                reporter.log(
+                    f"OCR 进程就绪：{worker_count} 个（实际设备 "
+                    + "、".join(devices)
+                    + "）"
+                )
+            ocr_workers_used = worker_count
+            ocr_devices = list(devices)
+            for worker_index in range(len(engines)):
+                start_lane(worker_index)
+            lanes_remaining = len(engines)
+            while lanes_remaining > 0:
+                if stop_event is not None and stop_event.is_set():
+                    abort_dispatch.set()
+                    if cancelled is None:
+                        cancelled = PipelineCancelled("任务已停止")
+                try:
+                    kind, page_index, payload, worker_index = results.get(
+                        timeout=0.25
+                    )
+                except queue.Empty:
+                    if stop_event is not None and stop_event.is_set():
+                        abort_dispatch.set()
+                        if cancelled is None:
+                            cancelled = PipelineCancelled("任务已停止")
+                    continue
+                if kind == "lane_done":
+                    lanes_remaining -= 1
+                    continue
+                page = (
+                    page_by_index.get(int(page_index))
+                    if page_index is not None
+                    else None
+                )
+                if kind == "ok":
+                    if page is None:
+                        continue
+                    index = int(page_index)
+                    try:
+                        evaluation = evaluate_lines(payload, page, config.ocr)
+                        atomic_write_json(
+                            _raw_path(raw_dir, index), compact_lines(payload)
+                        )
+                        page.update(_page_metrics_from_evaluation(evaluation))
+                        page.update(
+                            {
+                                "ocr_status": "done",
+                                "ocr_error": "",
+                                "ocr_retry_status": "",
+                                "retry_reasons": [],
+                                "retry_blocking_reasons": [],
+                                "retry_variant": "",
+                                "review_accepted": False,
+                                "export_status": "pending",
+                                "failure_stage": "",
+                                "failure_reason": "",
+                            }
+                        )
+                        save_manifest(manifest_path, manifest)
+                    except PipelineCancelled:
+                        abort_dispatch.set()
+                        if cancelled is None:
+                            cancelled = PipelineCancelled("任务已停止")
+                        continue
+                    except Exception as exc:  # noqa: BLE001
+                        if not continue_on_page_error:
+                            abort_dispatch.set()
+                        try:
+                            mark_page_failed(page, "ocr", str(exc))
+                            save_manifest(manifest_path, manifest)
+                        except Exception:
+                            abort_dispatch.set()
+                            record_error(index, exc)
+                            continue
+                        reporter.detail(
+                            f"OCR 失败原始错误（第 {index} 页）："
+                            f"{type(exc).__name__}: {exc}",
+                            "ERROR",
+                        )
+                        if (
+                            continue_on_page_error
+                            and not error_records
+                            and cancelled is None
+                        ):
+                            reporter.warn(
+                                f"第 {index} 页 OCR 失败，已记录到失败页报告并继续："
+                                + f"{type(exc).__name__}: "
+                                + _sanitize_error_text(exc, (input_dir, output_dir))
+                            )
+                            continue
+                        record_error(index, exc)
+                        abort_dispatch.set()
+                        continue
+                    ocr_done += 1
+                    reporter.progress(
+                        "ocr",
+                        ocr_done,
+                        ocr_total,
+                        f"OCR 识别 {ocr_done} / {ocr_total} 页",
+                    )
+                    reporter.detail(
+                        f"OCR 第 {index:04d} 页 {page['filename']}：{page['kind']}，"
+                        f"字符 {page['char_count']}，置信度 {page['mean_confidence']}"
+                        f"（累计完成 {ocr_done}/{ocr_total}）"
+                    )
+                    continue
+                if kind != "error":
+                    continue
+                exc = payload
+                if isinstance(exc, PipelineCancelled):
+                    abort_dispatch.set()
+                    if cancelled is None:
+                        cancelled = PipelineCancelled("任务已停止")
+                    continue
+                if cancelled is not None:
+                    abort_dispatch.set()
+                    continue
+                if page_index is not None:
+                    reporter.detail(
+                        f"OCR 失败原始错误（第 {int(page_index)} 页）："
+                        f"{type(exc).__name__}: {exc}",
+                        "ERROR",
+                    )
+                if not continue_on_page_error:
+                    # Stop handing out pages before persisting the failure so
+                    # no other idle lane can start another page meanwhile.
+                    abort_dispatch.set()
+                fatal = bool(getattr(exc, "engine_fatal", False))
+                if page is not None and not fatal:
+                    try:
+                        mark_page_failed(page, "ocr", str(exc))
+                        save_manifest(manifest_path, manifest)
+                    except Exception as save_exc:
+                        fatal = True
+                        exc = save_exc
+                if fatal or page is None:
+                    abort_dispatch.set()
+                    record_error(
+                        int(page_index) if page_index is not None else None, exc
+                    )
+                    continue
+                index = int(page_index)
+                if (
+                    continue_on_page_error
+                    and not error_records
+                ):
+                    reporter.warn(
+                        f"第 {index} 页 OCR 失败，已记录到失败页报告并继续："
+                        + f"{type(exc).__name__}: "
+                        + _sanitize_error_text(exc, (input_dir, output_dir))
+                    )
+                    # The lane exits after reporting any error.  Restart it on
+                    # the same still-healthy engine so the remaining pages keep
+                    # the configured worker count.
+                    start_lane(worker_index)
+                    lanes_remaining += 1
+                    continue
+                record_error(index, exc)
+                abort_dispatch.set()
+            if stop_event is not None and stop_event.is_set():
+                if cancelled is None:
+                    cancelled = PipelineCancelled("任务已停止")
+        finally:
+            abort_dispatch.set()
+            # Closing the engines first unblocks any lane still waiting in a
+            # worker response; joining then guarantees no lane outlives OCR.
+            for engine in engines:
+                _close_ocr_engine(engine)
+            for thread in threads:
+                thread.join(timeout=10.0)
+
+        if cancelled is not None:
+            raise cancelled
+        if error_records:
+            # Prefer a fatal worker/environment error; otherwise raise the
+            # lowest failed page index so the reported error is deterministic
+            # even when two in-flight pages fail in different orders.
+            fatal_records = [
+                item
+                for item in error_records
+                if getattr(item[1], "engine_fatal", False)
+            ]
+            if fatal_records:
+                failed_index, error = fatal_records[0]
+            else:
+                failed_index, error = min(
+                    error_records,
+                    key=lambda item: (
+                        item[0] is None,
+                        item[0] if item[0] is not None else 0,
+                    ),
+                )
+            for other_index, other_error in error_records:
+                if other_error is error:
+                    continue
+                reporter.detail(
+                    f"OCR 失败补充记录（第 {other_index} 页）："
+                    f"{type(other_error).__name__}: {other_error}",
+                    "ERROR",
+                )
+            safe_error = _sanitize_error_text(error, (input_dir, output_dir))
+            if getattr(error, "engine_fatal", False):
+                raise OcrEngineError(
+                    f"OCR 进程故障，已停止全部 OCR 进程：{safe_error}"
+                ) from error
+            raise OcrEngineError(
+                f"第 {failed_index} 页 OCR 失败：{safe_error}"
+            ) from error
+        ocr_done = sum(
+            page.get("ocr_status") == "done" for page in manifest["pages"]
+        )
         reporter.progress(
             "ocr",
             ocr_done,
             ocr_total,
-            f"OCR 识别 {ocr_done} / {ocr_total} 页（第 {index} 页）",
+            f"OCR 完成：成功 {ocr_done} / {ocr_total} 页",
         )
-        reporter.log(
-            f"OCR 第 {index:04d} 页 {page['filename']}：{page['kind']}，"
-            f"字符 {page['char_count']}，置信度 {page['mean_confidence']}"
-        )
-    if pending:
-        reporter.progress("ocr", ocr_total, ocr_total, f"OCR 完成，共 {ocr_total} 页")
+    reporter.log(
+        f"页面分类：正文页 {sum(page.get('kind') == 'body' for page in manifest['pages'])}，"
+        f"封面/插图页 {sum(page.get('kind') in IMAGE_KINDS for page in manifest['pages'])}，"
+        f"跳过页 {sum(page.get('kind') in {'toc', 'copyright', 'blank'} for page in manifest['pages'])}"
+    )
 
     # ---------------------------------------------------------- quality pass
     _check_cancelled(stop_event)
@@ -710,9 +1186,17 @@ def run_pipeline(
                 ),
             }
         if new_retry_rows:
+            blocking_count = sum(
+                row.get("status") == "blocking_review"
+                for row in new_retry_rows.values()
+            )
+            other_count = len(new_retry_rows) - blocking_count
             reporter.log(
-                f"OCR 质量标记：{len(new_retry_rows)} 页写入复核/短页/行级提示表"
-                "（2.0.0 不自动增强重识别）"
+                f"OCR 质量检查：{len(new_retry_rows)} 页有待复核/提示"
+                f"（需复核 {blocking_count} 页，其他提示 {other_count} 页）；"
+                f"详见 {reporter.display_path(retry_csv_path)} 与 "
+                f"{reporter.display_path(quality_report_path)}",
+                "WARN" if blocking_count else "INFO",
             )
         else:
             reporter.log("OCR 质量检查：没有需要人工复核的低质量页")
@@ -770,10 +1254,10 @@ def run_pipeline(
     ]
     write_csv(failed_report_path, FAILED_PAGE_FIELDS, failed_rows)
     if failed_pages:
-        reporter.log(
+        reporter.warn(
             f"失败页共 {len(failed_pages)} 页（未包含在导出中）："
             + "、".join(str(index) for index in failed_pages)
-            + f"；详见 {failed_report_path}"
+            + f"；详见 {reporter.display_path(failed_report_path)}"
         )
 
     blocking_pages = [
@@ -782,23 +1266,12 @@ def run_pipeline(
         if page.get("ocr_retry_status") == "blocking_review"
     ]
     if blocking_pages:
-        reporter.log(
+        reporter.warn(
             f"OCR 质量提示：有 {len(blocking_pages)} 页需要人工复核，"
-            f"详见 {retry_csv_path}"
+            f"详见 {reporter.display_path(retry_csv_path)}"
         )
     if config.ocr.strict_gate and blocking_pages:
         raise QualityGateError(blocking_pages, retry_csv_path)
-
-    # Release the OCR engine before the network-bound translation phase.
-    engine = engine_holder.pop("engine", None)
-    if engine is not None:
-        close = getattr(engine, "close", None)
-        if callable(close):
-            try:
-                close()
-            except Exception:
-                pass
-        del engine
 
     ocr_stage.finish()
 
@@ -884,7 +1357,7 @@ def run_pipeline(
                 config,
                 resolved_key,
                 stop_event=stop_event,
-                on_log=reporter.log,
+                on_log=lambda message: reporter.log(message, "WARN"),
             )
             owned_generation_client = True
         try:
@@ -917,15 +1390,15 @@ def run_pipeline(
             manual_glossary_entries, generated_glossary_entries
         )
         reporter.log(
-            f"自动术语表已写入 {generated_glossary_path}："
+            f"自动术语表已写入 {reporter.display_path(generated_glossary_path)}："
             f"{len(generated_glossary_entries)} 条，采用 {generated_entries_used} 条；"
             f"手工术语表 {len(manual_glossary_entries)} 条优先"
         )
         glossary_warnings = list(glossary_generation_metadata.get("warnings", []) or [])
         if glossary_warnings:
-            reporter.log(
-                f"提示：自动术语表生成有 {len(glossary_warnings)} 条警告，"
-                f"已合并记录到 {glossary_generation_review_path}"
+            reporter.warn(
+                f"自动术语表生成有 {len(glossary_warnings)} 条警告，"
+                f"已合并记录到 {reporter.display_path(glossary_generation_review_path)}"
             )
         reporter.progress("glossary", 1, 1, "术语表生成完成")
         glossary_stage.finish()
@@ -969,7 +1442,7 @@ def run_pipeline(
                     reasoning_budget_tokens=settings.reasoning_budget_tokens,
                     max_retry_wait_seconds=settings.max_retry_wait_seconds,
                     stop_event=stop_event,
-                    on_log=reporter.log,
+                    on_log=lambda message: reporter.log(message, "WARN"),
                 )
                 owned_merge_client = True
         try:
@@ -982,7 +1455,7 @@ def run_pipeline(
                 stop_event=stop_event,
                 on_log=reporter.log,
                 on_progress=lambda current, total, message: reporter.progress(
-                    "translate", current, total, message
+                    "merge", current, total, message
                 ),
             )
         finally:
@@ -1031,7 +1504,7 @@ def run_pipeline(
                 config,
                 resolved_key,
                 stop_event=stop_event,
-                on_log=reporter.log,
+                on_log=lambda message: reporter.log(message, "WARN"),
             )
             owned_client = True
         from .cache import TranslationCache
@@ -1089,13 +1562,13 @@ def run_pipeline(
                     reporter.log(
                         f"术语候选提取：新增 {candidate_count} 条待审候选"
                         f"（共 {len(merged_candidates)} 条），未修改正式术语表："
-                        f"{candidates_path}"
+                        f"{reporter.display_path(candidates_path)}"
                     )
                 except Exception as exc:  # noqa: BLE001 - optional post-pass
                     candidate_warnings.append(f"术语候选提取失败（翻译结果已保留）：{exc}")
-                    reporter.log(candidate_warnings[-1])
+                    reporter.warn(candidate_warnings[-1])
                 for warning in candidate_warnings:
-                    reporter.log(f"术语候选提示：{warning}")
+                    reporter.warn(f"术语候选提示：{warning}")
         finally:
             cache.close()
             if owned_client and hasattr(client_obj, "close"):
@@ -1114,7 +1587,7 @@ def run_pipeline(
             machine_translations=machine_by_block,
         )
         write_translation_units(translation_units_path, units_to_write)
-        reporter.log(f"机器译文快照写入 {translation_units_path}")
+        reporter.detail(f"机器译文快照写入 {translation_units_path}")
         write_translation_reports(reports_dir, translation_summary)
         reporter.log(
             f"翻译完成：{translation_summary.translated_blocks} 个段落，"
@@ -1129,8 +1602,7 @@ def run_pipeline(
         if provider_prompt_hits > 0:
             reporter.log(
                 f"API 用量：供应商提示词前缀缓存命中 {provider_prompt_hits} tokens"
-                "（这是 API 对相同前缀的自动缓存，不是本应用的译文块缓存，"
-                "不代表跳过了翻译请求）"
+                "（供应商自动缓存，未跳过本应用请求）"
             )
         translation_stage.finish()
         if config.paragraph_merge.enabled:
@@ -1152,17 +1624,20 @@ def run_pipeline(
         include_translation=include_translation,
     )
     reporter.progress("export", 1, 1, "Markdown 导出完成")
-    reporter.log(f"日文 Markdown：{export.jp_markdown}")
+    reporter.log(f"日文 Markdown：{reporter.display_path(export.jp_markdown)}")
     if export.zh_markdown:
-        reporter.log(f"中文 Markdown：{export.zh_markdown}")
+        reporter.log(f"中文 Markdown：{reporter.display_path(export.zh_markdown)}")
     if export.assets_dir:
-        reporter.log(f"插图目录：{export.assets_dir}（{export.asset_count} 张）")
+        reporter.log(
+            f"插图目录：{reporter.display_path(export.assets_dir)}"
+            f"（{export.asset_count} 张）"
+        )
     else:
         reporter.log("本次没有需要导出的封面/插图")
     if export.stale_translation is not None:
         reporter.log(
             "本次未生成中文 Markdown；旧中文稿已改名保留："
-            f"{export.stale_translation}"
+            f"{reporter.display_path(export.stale_translation)}"
         )
     export_stage.finish()
 
@@ -1198,22 +1673,25 @@ def run_pipeline(
         write_run_summary(
             reports_dir / "paragraph_merge.json", paragraph_summary.to_dict()
         )
+    blocking_warning = ""
     if blocking_pages:
-        warnings.append(
-            f"有 {len(blocking_pages)} 页 OCR 需要人工复核，详见 {retry_csv_path}"
+        blocking_warning = (
+            f"有 {len(blocking_pages)} 页 OCR 需要人工复核，"
+            f"详见 {reporter.display_path(retry_csv_path)}"
         )
+        warnings.append(blocking_warning)
     if length_review_count:
         warnings.append(f"有 {length_review_count} 页 OCR 字数异常，建议抽查")
     if short_page_count:
         reporter.log(
             f"OCR 短页提示：{short_page_count} 页字数偏少但置信度正常，"
-            f"通常为章节/卷尾边界，详见 {quality_report_path}"
+            f"通常为章节/卷尾边界，详见 {reporter.display_path(quality_report_path)}"
         )
     if failed_pages:
         warnings.append(
             f"有 {len(failed_pages)} 页处理失败，未包含在导出中："
             + "、".join(str(index) for index in failed_pages)
-            + f"；详见 {failed_report_path}"
+            + f"；详见 {reporter.display_path(failed_report_path)}"
         )
     if parse_only:
         warnings.append(
@@ -1243,12 +1721,14 @@ def run_pipeline(
     # after a later stage (e.g. wiki 404s appearing after paragraph merge).
     already_logged = set(glossary_warning_messages) | set(candidate_warnings)
     already_logged.update(translation_consistency_warnings)
+    if blocking_warning:
+        already_logged.add(blocking_warning)
     if paragraph_summary is not None:
         already_logged.update(paragraph_summary.warnings)
     for warning in warnings:
         if warning in already_logged:
             continue
-        reporter.log(f"提示：{warning}")
+        reporter.warn(warning)
 
     elapsed = round(time.monotonic() - started, 2)
     run_ended_at = datetime.now()
@@ -1257,6 +1737,10 @@ def run_pipeline(
         f"开始 {run_started_at.strftime('%H:%M:%S')}，"
         f"结束 {run_ended_at.strftime('%H:%M:%S')}，"
         f"用时 {format_elapsed_duration(elapsed)}（{elapsed:.1f} 秒）"
+    )
+    reporter.log(
+        f"报告：{reporter.display_path(reports_dir / 'run_summary.json')}；"
+        f"详细日志：{reporter.display_path(reporter.detail_log_path)}"
     )
     summary_payload = {
         "generated_at": utc_now(),
@@ -1277,6 +1761,9 @@ def run_pipeline(
         },
         "ocr": {
             "continue_on_page_error": continue_on_page_error,
+            "concurrency": int(config.ocr.concurrency),
+            "workers_used": ocr_workers_used,
+            "devices": ocr_devices,
             "blocking_review_pages": blocking_pages,
             "length_review_pages": length_review_count,
             "short_page_pages": short_page_count,
@@ -1396,7 +1883,10 @@ def run_pipeline(
             "assets_count": export.asset_count,
         },
         "warnings": warnings,
-        "logs": {"run_log": str(reporter.log_path)},
+        "logs": {
+            "run_log": str(reporter.log_path),
+            "run_detail_log": str(reporter.detail_log_path),
+        },
     }
     write_run_summary(reports_dir / "run_summary.json", summary_payload)
     reporter.progress("done", 1, 1, "处理完成")

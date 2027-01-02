@@ -218,6 +218,7 @@ class GodotBackendProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(config_data["config"]["api"]["max_retry_wait_seconds"], 60)
         self.assertEqual(config_data["config"]["ocr"]["backend"], "ndlocr48")
         self.assertEqual(config_data["config"]["ocr"]["ndlocr48_device"], "auto")
+        self.assertEqual(config_data["config"]["ocr"]["concurrency"], 1)
         for retired in (
             "ndlocr_python",
             "device",
@@ -372,6 +373,7 @@ class GodotBackendProtocolTests(unittest.IsolatedAsyncioTestCase):
                     "translation": {"concurrency": 32},
                     "ocr": {
                         "ndlocr48_device": "cpu",
+                        "concurrency": 2,
                         "retry_timeout_seconds": 45,
                     },
                     "paragraph_merge": {
@@ -401,6 +403,7 @@ class GodotBackendProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(config_data["config"]["glossary_generation"]["enabled"])
         self.assertEqual(config_data["config"]["translation"]["concurrency"], 32)
         self.assertEqual(config_data["config"]["ocr"]["ndlocr48_device"], "cpu")
+        self.assertEqual(config_data["config"]["ocr"]["concurrency"], 2)
         self.assertNotIn("retry_timeout_seconds", config_data["config"]["ocr"])
         merge_payload = config_data["config"]["paragraph_merge"]
         self.assertTrue(merge_payload["enabled"])

@@ -15,6 +15,15 @@ from novel_translator.ocr_engine import OcrLine
 TRANSLATION_FILLER = "这是用于验证翻译流程的中文测试译文，内容与原文长度大致对应。"
 
 
+def log_collector(target: list[str]):
+    """Adapter for pipeline/module log callbacks of any supported arity."""
+
+    def _collect(message: str, level: str = "INFO", detail: bool = False) -> None:
+        target.append(message)
+
+    return _collect
+
+
 def make_vertical_lines(
     paragraphs: list[list[str]],
     *,

@@ -94,6 +94,8 @@ class GodotGuiContractTests(unittest.TestCase):
             "仅导出",
             "清空日志",
             "打开目录",
+            "阶段进度",
+            "ProgressBar",
         ):
             self.assertIn(label, work)
         for label in (
@@ -119,6 +121,7 @@ class GodotGuiContractTests(unittest.TestCase):
             "上下文段落数",
             "翻译并发数",
             "合并并发数",
+            "OCR 并发进程数",
             "保留日志份数",
             "提取术语候选（待审）",
             "自动生成术语表（解析后、翻译前）",
@@ -133,6 +136,8 @@ class GodotGuiContractTests(unittest.TestCase):
         for label in ("准备 OCR 模型", "OCR 模型"):
             self.assertIn(label, about)
         self.assertIn("folders_added", (GODOT / "scripts" / "ui" / "folder_drop_zone.gd").read_text(encoding="utf-8"))
+        self.assertIn("_stage_bars", work)
+        self.assertNotIn("_progress_bar", work)
         self.assertIn('"filename_hints": {', config)
         self.assertIn('"filename_hints.blank": _hint_form_value(_hint_blank_edit)', config)
         self.assertIn("_default_hint_tokens", config)
@@ -299,6 +304,16 @@ class GodotGuiContractTests(unittest.TestCase):
         self.assertIn('STATUS_GLOSSARY: "生成术语表"', proto)
         work = (GODOT / "scripts" / "pages" / "work_page.gd").read_text(encoding="utf-8")
         self.assertIn("解析 → 生成术语表 → 翻译", work)
+        about = (GODOT / "scripts" / "pages" / "about_page.gd").read_text(
+            encoding="utf-8"
+        )
+        for text in (config, about):
+            for removed in ("旧版", "PaddleOCR", "已移除", "多 API"):
+                self.assertNotIn(removed, text)
+        project = (GODOT / "project.godot").read_text(encoding="utf-8")
+        self.assertNotIn("多 API", project)
+        self.assertIn("DeepSeek 翻译", project)
+        self.assertIn("DeepSeek 翻译", about)
 
 
 if __name__ == "__main__":

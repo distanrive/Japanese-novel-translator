@@ -43,7 +43,7 @@ MAX_CONSECUTIVE_MERGE_FAILURES = 2
 # 6 more were skipped by the old consecutive-failure stop), so the merge stage
 # now uses the main API's configured allowance (default 65536) instead of a
 # separate small cap.  The main translation budget is untouched.
-LogCallback = Callable[[str], None]
+LogCallback = Callable[..., None]
 ProgressCallback = Callable[[int, int, str], None]
 
 PARAGRAPH_MERGE_SYSTEM_PROMPT = """你是中文小说的段落排版编辑。用户会给出若干已经翻译完成、按原文顺序排列的短段落，每段带有固定的 [BLK:n] 编号。
@@ -675,7 +675,13 @@ def merge_paragraphs(
     failure_run = 0
     buffered_failures = 0
 
-    _log = on_log or (lambda _message: None)
+    def _log(message: str, level: str = "INFO", detail: bool = False) -> None:
+        if on_log is not None:
+            try:
+                on_log(message, level, detail)
+            except Exception:  # noqa: BLE001 - logging must never break the merge
+                pass
+
     _progress = on_progress or (lambda _current, _total, _message: None)
     total_batches = len(batches)
     workers = min(
@@ -759,7 +765,8 @@ def merge_paragraphs(
         block_ids = batches[index]
         _log(
             f"段落合并 {index + 1}/{total_batches} 批开始："
-            f"block {block_ids[0]}–{block_ids[-1]}（{len(block_ids)} 块）"
+            f"block {block_ids[0]}–{block_ids[-1]}（{len(block_ids)} 块）",
+            detail=True,
         )
         future = executor.submit(run_batch, block_ids)
         in_flight[future] = index
@@ -808,7 +815,7 @@ def merge_paragraphs(
                         )
                         failures_by_index[index] = (block_ids, exc)
                         warning_by_index[index] = warning
-                        _log("提示：" + warning)
+                        _log(warning, "WARN")
                         fatal_kind = (
                             isinstance(exc, ApiError)
                             and not exc.retryable
@@ -845,8 +852,14 @@ def merge_paragraphs(
                             cache.save()
                         except OSError as exc:
                             _log(
-                                "提示：段落合并批次缓存写入失败"
-                                f"（本次结果仍有效）：{exc}"
+                                "段落合并批次缓存写入失败"
+                                "（本次结果仍有效）",
+                                "WARN",
+                            )
+                            _log(
+                                "段落合并批次缓存写入失败详情："
+                                f"{type(exc).__name__}: {exc}",
+                                detail=True,
                             )
                     successful_groups[index] = groups
                     record_outcome(index, "success")
@@ -856,7 +869,8 @@ def merge_paragraphs(
                             "缓存命中"
                             if cache_hit
                             else f"用时 {batch_elapsed:.1f} 秒"
-                        )
+                        ),
+                        detail=True,
                     )
                     completed += 1
                     _progress(
@@ -878,7 +892,7 @@ def merge_paragraphs(
                 f"段落合并提前停止（{stop_reason}{detail}）：其余 "
                 f"{unsent_count} 批保留原段落，未再请求 API"
             )
-            _log("提示：" + stop_warning)
+            _log(stop_warning, "WARN")
             _progress(
                 total_batches,
                 total_batches,

@@ -64,6 +64,10 @@ DEFAULT_CONTEXT_PARAGRAPHS = 100
 DEFAULT_TRANSLATION_CONCURRENCY = 64
 DEFAULT_PARAGRAPH_MERGE_CONCURRENCY = 64
 MAX_CONCURRENCY = 256
+# OCR workers are full model processes (GPU memory is the limiting resource),
+# so the deliberate cap is much lower than the network-call concurrency caps.
+DEFAULT_OCR_CONCURRENCY = 1
+MAX_OCR_CONCURRENCY = 4
 
 try:  # Optional convenience: a local .env may provide DEEPSEEK_API_KEY.
     from dotenv import load_dotenv
@@ -120,6 +124,7 @@ class OcrConfig:
     backend: str = "ndlocr48"
     ndlocr48_python: str = ""
     ndlocr48_device: str = "auto"
+    concurrency: int = DEFAULT_OCR_CONCURRENCY
     confidence_threshold: float = 0.82
     text_ratio_threshold: float = 0.65
     min_reference_chars: int = 260
@@ -371,6 +376,9 @@ class AppConfig:
         ocr.ndlocr48_device = str(ocr.ndlocr48_device or "").strip().lower()
         if ocr.ndlocr48_device not in {"auto", "cpu", "cuda"}:
             ocr.ndlocr48_device = "auto"
+        ocr.concurrency = min(
+            MAX_OCR_CONCURRENCY, max(1, int(ocr.concurrency))
+        )
         ocr.confidence_threshold = min(1.0, max(0.0, float(ocr.confidence_threshold)))
         ocr.text_ratio_threshold = min(1.0, max(0.05, float(ocr.text_ratio_threshold)))
         ocr.min_reference_chars = min(5000, max(20, int(ocr.min_reference_chars)))

@@ -38,6 +38,18 @@ class NDLOCR48EngineError(OcrEngineError):
     pass
 
 
+class NDLOCR48WorkerError(NDLOCR48EngineError):
+    """Engine-level failure (crash, timeout, unusable process).
+
+    Page-local recognition failures stay plain ``NDLOCR48EngineError`` and may
+    be skipped with ``continue_on_page_error``.  A dead or timed-out worker is
+    different: continuing to feed it would only repeat the same failure, so the
+    pipeline stops the OCR pass and closes every sibling worker.
+    """
+
+    engine_fatal = True
+
+
 def _venv_python(venv_dir: Path) -> Path:
     if os.name == "nt":
         return venv_dir / "Scripts" / "python.exe"
@@ -181,6 +193,7 @@ class NDLOCR48OcrEngine:
         self._stderr_tail: deque[str] = deque(maxlen=30)
         self._next_id = 0
         self._closed = False
+        self.actual_device = ""
         self._proc = self._start_worker()
         self._reader_thread = threading.Thread(
             target=self._read_responses, name="ndlocr48-reader", daemon=True
@@ -273,7 +286,7 @@ class NDLOCR48OcrEngine:
                 raise PipelineCancelled("任务已停止")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise NDLOCR48EngineError(
+                raise NDLOCR48WorkerError(
                     f"{self.display_name} 响应超时（{timeout:.0f} 秒）"
                 )
             try:
@@ -282,7 +295,7 @@ class NDLOCR48OcrEngine:
                 continue
             if message is None:
                 code = self._proc.poll()
-                raise NDLOCR48EngineError(
+                raise NDLOCR48WorkerError(
                     f"{self.display_name} 工作进程已退出"
                     + (f"（退出码 {code}）" if code is not None else "")
                     + self._stderr_hint()
@@ -295,6 +308,7 @@ class NDLOCR48OcrEngine:
 
     def _wait_ready(self) -> None:
         message = self._wait_for(None, self.ready_timeout_seconds)
+        self.actual_device = str(message.get("device") or "")
         if not message.get("ready"):
             raise NDLOCR48EngineError(
                 f"{self.display_name} 初始化失败："
@@ -305,7 +319,7 @@ class NDLOCR48OcrEngine:
 
     def recognize(self, image_path: Path) -> list[OcrLine]:
         if self._closed or self._proc.poll() is not None:
-            raise NDLOCR48EngineError(f"{self.display_name} 工作进程已关闭")
+            raise NDLOCR48WorkerError(f"{self.display_name} 工作进程已关闭")
         self._next_id += 1
         request_id = self._next_id
         path = str(Path(image_path).resolve())
@@ -315,7 +329,9 @@ class NDLOCR48OcrEngine:
             self._proc.stdin.write(json.dumps(request, ensure_ascii=False) + "\n")
             self._proc.stdin.flush()
         except (OSError, ValueError) as exc:
-            raise NDLOCR48EngineError(f"无法向 {self.display_name} 发送请求：{exc}") from exc
+            raise NDLOCR48WorkerError(
+                f"无法向 {self.display_name} 发送请求：{exc}"
+            ) from exc
         response = self._wait_for(request_id, self.timeout_seconds)
         if not response.get("ok"):
             raise NDLOCR48EngineError(

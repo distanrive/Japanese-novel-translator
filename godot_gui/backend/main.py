@@ -309,6 +309,7 @@ _CONFIG_SCHEMA: dict[str, tuple[str, str, type]] = {
     "ocr.backend": ("ocr", "backend", str),
     "ocr.ndlocr48_python": ("ocr", "ndlocr48_python", str),
     "ocr.ndlocr48_device": ("ocr", "ndlocr48_device", str),
+    "ocr.concurrency": ("ocr", "concurrency", int),
     "ocr.confidence_threshold": ("ocr", "confidence_threshold", float),
     "ocr.text_ratio_threshold": ("ocr", "text_ratio_threshold", float),
     "ocr.min_reference_chars": ("ocr", "min_reference_chars", int),
@@ -544,6 +545,11 @@ def _phase_percent(phase: str, current: int, total: int) -> float:
         return 66.0 + 6.0 * fraction
     if phase == "translate":
         return 72.0 + 22.0 * fraction
+    # Paragraph merge runs after translation has already moved the total to
+    # 94%; keep the list's overall percentage unchanged while its own stage
+    # progress is reported separately through phase_percent.
+    if phase == "merge":
+        return 94.0
     if phase == "export":
         return 94.0 + 5.0 * fraction
     if phase == "done":
@@ -632,6 +638,10 @@ class JobManager:
         await self._hub.broadcast({"type": "job_status", "path": job.path, "status": status})
 
     async def _log(self, job: Job, level: str, line: str) -> None:
+        # Routine DEBUG diagnostics stay out of the GUI.  Pipeline detail
+        # messages are written by the worker to run_detail.log directly.
+        if str(level).upper() == "DEBUG":
+            return
         await self._hub.broadcast(
             {"type": "log", "path": job.path, "level": level, "line": line}
         )
@@ -945,6 +955,10 @@ class JobManager:
                 current, total = 0, 0
             message = str(payload.get("message", ""))
             percent = _phase_percent(phase, current, total)
+            phase_fraction = 0.0
+            if total > 0:
+                phase_fraction = max(0.0, min(1.0, float(current) / float(total)))
+            phase_percent = round(phase_fraction * 100.0, 2)
             job.percent = max(job.percent, percent)
             job.stage = phase
             if phase in {
@@ -963,6 +977,7 @@ class JobManager:
                     "path": job.path,
                     "phase": phase,
                     "percent": round(job.percent, 2),
+                    "phase_percent": phase_percent,
                     "message": message,
                 }
             )
